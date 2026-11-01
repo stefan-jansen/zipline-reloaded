@@ -670,8 +670,13 @@ class FixedBasisPointsSlippage(SlippageModel):
         if shares_to_fill == 0:
             raise LiquidityExceeded()
 
+        fill_price = price + price * (self.percentage * order.direction)
+
+        if fill_price_worse_than_limit_price(fill_price, order):
+            return None, None
+
         return (
-            price + price * (self.percentage * order.direction),
+            fill_price,
             shares_to_fill * order.direction,
         )
 
