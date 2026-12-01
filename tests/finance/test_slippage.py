@@ -1416,3 +1416,54 @@ class FixedBasisPointsSlippageTestCase(WithCreateBarData, ZiplineTestCase):
             )
         )
         assert 0 == len(orders_txns)
+
+    @parameterized.expand(
+        [
+            # The bar closes at 3.00, so 5 bps of slippage gives 3.0015 for a
+            # buy and 2.9985 for a sell.
+            ("buy_limit_below_fill_price", 10, 3.001, None, 0),
+            ("sell_limit_above_fill_price", -10, 2.999, None, 0),
+            ("buy_limit_above_fill_price", 10, 3.002, None, 10),
+            ("sell_limit_below_fill_price", -10, 2.998, None, -10),
+            # A limit order that was reached on an earlier bar stays triggered,
+            # so the limit must still be checked when the price has moved away.
+            ("buy_limit_reached_on_earlier_bar", 10, 2.995, 2.99, 0),
+            ("sell_limit_reached_on_earlier_bar", -10, 3.005, 3.01, 0),
+        ]
+    )
+    def test_limit_price(
+        self, name, order_amount, limit_price, earlier_price, expected_amount
+    ):
+        slippage_model = FixedBasisPointsSlippage(basis_points=5, volume_limit=0.1)
+
+        order = Order(
+            dt=datetime.datetime(2006, 1, 5, 14, 30, tzinfo=pytz.utc),
+            amount=order_amount,
+            filled=0,
+            asset=self.ASSET133,
+            limit=limit_price,
+        )
+        if earlier_price is not None:
+            order.check_triggers(
+                earlier_price,
+                datetime.datetime(2006, 1, 5, 14, 30, tzinfo=pytz.utc),
+            )
+            assert order.triggered
+
+        bar_data = self.create_bardata(simulation_dt_func=lambda: self.first_minute)
+
+        orders_txns = list(
+            slippage_model.simulate(
+                bar_data,
+                self.ASSET133,
+                [order],
+            )
+        )
+
+        filled = sum(txn.amount for _, txn in orders_txns)
+        assert filled == expected_amount
+        for _, txn in orders_txns:
+            if order_amount > 0:
+                assert txn.price <= limit_price
+            else:
+                assert txn.price >= limit_price
