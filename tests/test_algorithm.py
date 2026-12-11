@@ -3761,6 +3761,49 @@ class TestFuturesAlgo(zf.WithMakeAlgo, zf.ZiplineTestCase):
             expected_price = order_price + expected_impact
             assert txn["price"] == expected_price
 
+    def test_volatility_volume_share_limit_spans_open_orders(self):
+        algo_code = dedent(
+            """
+            from zipline.api import (
+                commission,
+                order,
+                set_commission,
+                set_slippage,
+                sid,
+                slippage,
+            )
+
+            def initialize(context):
+                set_commission(us_futures=commission.PerFutureTrade(0))
+                set_slippage(
+                    us_futures=slippage.VolatilityVolumeShare(volume_limit=0.05),
+                )
+                context.orders_placed = 0
+
+            def handle_data(context, data):
+                # Each order is larger than one bar's limit, so the first is
+                # still open when the second is placed a minute later.
+                if context.orders_placed < 2:
+                    order(sid(1), 10)
+                    context.orders_placed += 1
+            """
+        )
+        algo = self.make_algo(
+            script=algo_code,
+            trading_calendar=get_calendar("us_futures"),
+        )
+        results = algo.run()
+
+        txns = pd.DataFrame(
+            [txn for daily_txns in results["transactions"] for txn in daily_txns]
+        )
+        filled_per_minute = txns["amount"].abs().groupby(txns["dt"]).sum()
+
+        # 100 contracts trade each minute, so at most 100 * 0.05 = 5 can fill
+        # in a minute, however many orders are open.
+        assert filled_per_minute.max() == 5
+        assert filled_per_minute.sum() == 20
+
 
 class TestAnalyzeAPIMethod(zf.WithMakeAlgo, zf.ZiplineTestCase):
     START_DATE = pd.Timestamp("2016-01-05")

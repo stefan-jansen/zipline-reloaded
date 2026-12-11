@@ -955,6 +955,22 @@ class VolatilityVolumeShareTestCase(
         assert price is None
         assert amount is None
 
+    def test_volume_limit_spans_orders(self):
+        # With a volume limit of 0.05 and a bar volume of 100, all orders for
+        # the asset together can fill at most 100 * 0.05 = 5 contracts.
+        model = VolatilityVolumeShare(volume_limit=0.05)
+
+        minute = pd.Timestamp("2006-03-31 11:35AM", tz="UTC")
+        data = self.create_bardata(simulation_dt_func=lambda: minute)
+        orders = [
+            Order(dt=data.current_dt, asset=self.ASSET, amount=amount)
+            for amount in (3, 10)
+        ]
+
+        filled = [txn.amount for _, txn in model.simulate(data, self.ASSET, orders)]
+
+        assert filled == [3, 2]
+
 
 class MarketImpactTestCase(WithCreateBarData, ZiplineTestCase):
     ASSET_FINDER_EQUITY_SIDS = (1,)
