@@ -8,3 +8,8 @@ Bug Fixes
   keyword and forward explicit ``start`` and ``end`` bounds, while preserving
   right-sided calendars and the existing default start dates. A ``side`` other
   than ``"right"`` raises ``TypeError``.
+- Fixed ``VolatilityVolumeShare``, the default futures slippage model, letting
+  several open orders for the same contract fill more than ``volume_limit`` of
+  a bar's volume between them. Contracts already filled in the bar now count
+  against the limit, as in ``VolumeShareSlippage`` and
+  ``FixedBasisPointsSlippage``.
