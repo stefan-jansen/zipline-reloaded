@@ -121,48 +121,32 @@ def from_bundle_ingest_dirname(cs):
     return pd.Timestamp(cs.replace(";", ":"))
 
 
-def _valid_ingest_dirnames(dirnames):
-    """Keep only the directory names that are bundle ingestions.
-
-    Hidden directories' names are dropped silently. Any other directory's
-    name that is not an ingestion timestamp is dropped with a warning.
-
-    Parameters
-    ----------
-    dirnames : iterable[str]
-        The names of the entries in a bundle's data directory.
-
-    Returns
-    -------
-    valid_dirnames : list[str]
-        The names that ``from_bundle_ingest_dirname`` can read.
-    """
-    valid_dirnames = []
-    for dirname in dirnames:
-        if pth.hidden(dirname):
-            continue
-        try:
-            from_bundle_ingest_dirname(dirname)
-        except ValueError:
-            log.warning(
-                "Skipping folder '%s': folder name is not an ingestion timestamp.",
-                dirname,
-            )
-            continue
-        valid_dirnames.append(dirname)
-    return valid_dirnames
+def _valid_ingestions(bundle_path):
+    """Yield each ingestion's timestamp and directory name."""
+    with os.scandir(bundle_path) as entries:
+        for entry in entries:
+            if pth.hidden(entry.name) or not entry.is_dir():
+                continue
+            try:
+                timestamp = from_bundle_ingest_dirname(entry.name)
+            except ValueError:
+                timestamp = pd.NaT
+            if (
+                pd.isna(timestamp)
+                or timestamp.tzinfo is not None
+                or to_bundle_ingest_dirname(timestamp) != entry.name
+            ):
+                log.warning(
+                    "Skipping folder '%s': folder name is not an ingestion timestamp.",
+                    entry.name,
+                )
+                continue
+            yield timestamp, entry.name
 
 
 def ingestions_for_bundle(bundle, environ=None):
-    return sorted(
-        (
-            from_bundle_ingest_dirname(ing)
-            for ing in _valid_ingest_dirnames(
-                os.listdir(pth.data_path([bundle], environ))
-            )
-        ),
-        reverse=True,
-    )
+    ingestions = _valid_ingestions(pth.data_path([bundle], environ))
+    return sorted((timestamp for timestamp, _ in ingestions), reverse=True)
 
 
 RegisteredBundle = namedtuple(
@@ -547,17 +531,12 @@ def _make_bundle_core():
             cutoff = cutoff.tz_convert("UTC").tz_localize(None)
 
         try:
-            candidates = os.listdir(
-                pth.data_path([bundle_name], environ=environ),
-            )
+            ingestions = _valid_ingestions(pth.data_path([bundle_name], environ))
             return max(
-                (
-                    candidate
-                    for candidate in _valid_ingest_dirnames(candidates)
-                    if from_bundle_ingest_dirname(candidate) <= cutoff
-                ),
-                key=from_bundle_ingest_dirname,
-            )
+                (timestamp, dirname)
+                for timestamp, dirname in ingestions
+                if timestamp <= cutoff
+            )[1]
         except (ValueError, OSError) as e:
             if getattr(e, "errno", errno.ENOENT) != errno.ENOENT:
                 raise
@@ -643,12 +622,7 @@ def _make_bundle_core():
             ``keep_last``. This is a subclass of ``ValueError``.
         """
         try:
-            all_runs = sorted(
-                _valid_ingest_dirnames(
-                    os.listdir(pth.data_path([name], environ=environ))
-                ),
-                key=from_bundle_ingest_dirname,
-            )
+            all_runs = sorted(_valid_ingestions(pth.data_path([name], environ)))
         except OSError as e:
             if e.errno != errno.ENOENT:
                 raise
@@ -661,8 +635,8 @@ def _make_bundle_core():
 
         if keep_last is None:
 
-            def should_clean(name):
-                dt = from_bundle_ingest_dirname(name)
+            def should_clean(run):
+                dt, _ = run
                 return (before is not None and dt < before) or (
                     after is not None and dt > after
                 )
@@ -670,8 +644,8 @@ def _make_bundle_core():
         elif keep_last >= 0:
             last_n_dts = set(take(keep_last, reversed(all_runs)))
 
-            def should_clean(name):
-                return name not in last_n_dts
+            def should_clean(run):
+                return run not in last_n_dts
 
         else:
             raise BadClean(before, after, keep_last)
@@ -679,8 +653,9 @@ def _make_bundle_core():
         cleaned = set()
         for run in all_runs:
             if should_clean(run):
-                log.info("Cleaning %s.", run)
-                path = pth.data_path([name, run], environ=environ)
+                _, dirname = run
+                log.info("Cleaning %s.", dirname)
+                path = pth.data_path([name, dirname], environ=environ)
                 shutil.rmtree(path)
                 cleaned.add(path)
 

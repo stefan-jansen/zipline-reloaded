@@ -504,13 +504,12 @@ class BundleCoreTestCase(WithInstanceTmpDir, WithDefaultDateBounds, ZiplineTestC
 
         assert os.path.dirname(data.asset_finder) == first
 
-    def test_ingestions_skip_invalid_folder(self):
-        # A folder that is not named after a timestamp is not an ingestion,
-        # so it must not be listed.
+    @parameterized.expand(
+        [("unparseable", "my_folder"), ("year", "2000"), ("missing", "NaT")]
+    )
+    def test_ingestions_skip_invalid_folder(self, _case, folder):
         first = self._empty_ingest()
-        pth.ensure_directory(
-            pth.data_path(["bundle", "my_folder"], environ=self.environ)
-        )
+        pth.ensure_directory(pth.data_path(["bundle", folder], environ=self.environ))
 
         ingestions = ingestions_for_bundle("bundle", self.environ)
 
@@ -567,14 +566,17 @@ class BundleCoreTestCase(WithInstanceTmpDir, WithDefaultDateBounds, ZiplineTestC
             self._list_bundle() == set()
         ), "keep_last=0 did not remove the correct number of ingestions"
 
-    def test_clean_keeps_invalid_folder(self):
+    @parameterized.expand(
+        [("unparseable", "my_folder"), ("year", "2000"), ("missing", "NaT")]
+    )
+    def test_clean_keeps_invalid_folder(self, _case, folder):
         # ``clean`` deletes folders permanently, so it must only delete
         # ingestions. A folder that zipline did not make must stay.
         first = self._empty_ingest()
         second = self._empty_ingest()
         third = self._empty_ingest()
 
-        stray = pth.data_path(["bundle", "my_folder"], environ=self.environ)
+        stray = pth.data_path(["bundle", folder], environ=self.environ)
         pth.ensure_directory(stray)
 
         assert self._list_bundle() == {first, second, third, stray}
@@ -584,6 +586,17 @@ class BundleCoreTestCase(WithInstanceTmpDir, WithDefaultDateBounds, ZiplineTestC
             second,
         }
         assert self._list_bundle() == {third, stray}
+
+    def test_clean_keeps_real_ingestion_beside_newer_timestamped_file(self):
+        first = self._empty_ingest()
+        later = self._ts_of_run(first) + pd.Timedelta(days=1)
+        filename = to_bundle_ingest_dirname(later)
+        stray = pth.data_path(["bundle", filename], environ=self.environ)
+        with open(stray, "w") as stream:
+            stream.write("not an ingestion")
+
+        assert self.clean("bundle", keep_last=1, environ=self.environ) == set()
+        assert self._list_bundle() == {first, stray}
 
     @staticmethod
     def _ts_of_run(run):
