@@ -8,7 +8,7 @@ import click
 import logging
 import pandas as pd
 from zipline.utils.calendar_utils import get_calendar
-from toolz import curry, complement, take
+from toolz import curry, take
 
 from ..adjustments import SQLiteAdjustmentReader, SQLiteAdjustmentWriter
 from ..bcolz_daily_bars import BcolzDailyBarReader, BcolzDailyBarWriter
@@ -121,12 +121,45 @@ def from_bundle_ingest_dirname(cs):
     return pd.Timestamp(cs.replace(";", ":"))
 
 
+def _valid_ingest_dirnames(dirnames):
+    """Keep only the directory names that are bundle ingestions.
+
+    Hidden directories' names are dropped silently. Any other directory's
+    name that is not an ingestion timestamp is dropped with a warning.
+
+    Parameters
+    ----------
+    dirnames : iterable[str]
+        The names of the entries in a bundle's data directory.
+
+    Returns
+    -------
+    valid_dirnames : list[str]
+        The names that ``from_bundle_ingest_dirname`` can read.
+    """
+    valid_dirnames = []
+    for dirname in dirnames:
+        if pth.hidden(dirname):
+            continue
+        try:
+            from_bundle_ingest_dirname(dirname)
+        except ValueError:
+            log.warning(
+                "Skipping folder '%s': folder name is not an ingestion timestamp.",
+                dirname,
+            )
+            continue
+        valid_dirnames.append(dirname)
+    return valid_dirnames
+
+
 def ingestions_for_bundle(bundle, environ=None):
     return sorted(
         (
             from_bundle_ingest_dirname(ing)
-            for ing in os.listdir(pth.data_path([bundle], environ))
-            if not pth.hidden(ing)
+            for ing in _valid_ingest_dirnames(
+                os.listdir(pth.data_path([bundle], environ))
+            )
         ),
         reverse=True,
     )
@@ -520,7 +553,7 @@ def _make_bundle_core():
             return max(
                 (
                     candidate
-                    for candidate in filter(complement(pth.hidden), candidates)
+                    for candidate in _valid_ingest_dirnames(candidates)
                     if from_bundle_ingest_dirname(candidate) <= cutoff
                 ),
                 key=from_bundle_ingest_dirname,
@@ -611,9 +644,8 @@ def _make_bundle_core():
         """
         try:
             all_runs = sorted(
-                filter(
-                    complement(pth.hidden),
-                    os.listdir(pth.data_path([name], environ=environ)),
+                _valid_ingest_dirnames(
+                    os.listdir(pth.data_path([name], environ=environ))
                 ),
                 key=from_bundle_ingest_dirname,
             )
