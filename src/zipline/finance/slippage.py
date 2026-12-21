@@ -343,10 +343,10 @@ class FixedSlippage(SlippageModel):
 
     Notes
     -----
-    This model does not impose limits on the size of fills. An order for an
-    asset will always be filled as soon as any trading activity occurs in the
-    order's asset, even if the size of the order is greater than the historical
-    volume.
+    This model does not impose limits on the size of fills. An eligible order
+    can fill in full even if its size exceeds the historical volume. Orders
+    with a positive limit price wait until the spread-adjusted price meets
+    their limit.
     """
 
     def __init__(self, spread=0.0):
@@ -362,7 +362,11 @@ class FixedSlippage(SlippageModel):
     def process_order(self, data, order):
         price = data.current(order.asset, "close")
 
-        return (price + (self.spread / 2.0 * order.direction), order.amount)
+        fill_price = price + (self.spread / 2.0 * order.direction)
+        if fill_price_worse_than_limit_price(fill_price, order):
+            return None, None
+
+        return fill_price, order.amount
 
 
 class MarketImpactBase(SlippageModel):

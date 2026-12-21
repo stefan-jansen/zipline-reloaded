@@ -8,3 +8,6 @@ Bug Fixes
   keyword and forward explicit ``start`` and ``end`` bounds, while preserving
   right-sided calendars and the existing default start dates. A ``side`` other
   than ``"right"`` raises ``TypeError``.
+
+- Fixed ``FixedSlippage`` to leave orders with positive limit prices open
+  when the spread-adjusted fill price would violate their limit.
