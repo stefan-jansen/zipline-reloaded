@@ -11,21 +11,21 @@
 | **Test** **Status** | [![CI Tests](https://github.com/stefan-jansen/zipline-reloaded/actions/workflows/ci_tests_full.yml/badge.svg)](https://github.com/stefan-jansen/zipline-reloaded/actions/workflows/unit_tests.yml) [![PyPI](https://github.com/stefan-jansen/zipline-reloaded/actions/workflows/build_wheels.yml/badge.svg)](https://github.com/stefan-jansen/zipline-reloaded/actions/workflows/build_wheels.yml)  [![codecov](https://codecov.io/gh/stefan-jansen/zipline-reloaded/branch/main/graph/badge.svg)](https://codecov.io/gh/stefan-jansen/zipline-reloaded) |
 | **Community**       | [![Discourse](https://img.shields.io/discourse/topics?server=https%3A%2F%2Fexchange.ml4trading.io%2F)](https://exchange.ml4trading.io) [![ML4T](https://img.shields.io/badge/Powered%20by-ML4Trading-blue)](https://ml4trading.io) [![Twitter](https://img.shields.io/twitter/follow/ml4trading.svg?style=social)](https://twitter.com/ml4trading)                                                                                                                                                                                                                                                                                                                                                                                                          |
 
+## Development continues in ML4T Backtest
+
+Zipline Reloaded stays available and is maintained for bug, security and compatibility fixes.
+New feature work happens in [ML4T Backtest](https://github.com/ml4t/backtest), which keeps the
+event-driven model and adds configurable execution, accounting and risk, plus parity validation
+against Zipline.
+
+- [Migrating from Zipline](https://www.ml4trading.io/docs/backtest/user-guide/migrate-from-zipline/): a runnable strategy, and what changes in data preparation, callbacks and execution assumptions
+- [Backtest documentation](https://www.ml4trading.io/docs/backtest/): the workflows it supports
+- [The six ML4T libraries](https://www.ml4trading.io/libraries/): data, feature engineering, models, backtesting, diagnostics and live trading
+
 Zipline is a Pythonic event-driven system for backtesting, developed and used as the backtesting and live-trading engine by [crowd-sourced investment fund Quantopian](https://www.bizjournals.com/boston/news/2020/11/10/quantopian-shuts-down-cofounders-head-elsewhere.html). Since it closed late 2020, the domain that had hosted these docs expired. The library is used extensively in the book [Machine Larning for Algorithmic Trading](https://ml4trading.io)
 by [Stefan Jansen](https://www.linkedin.com/in/applied-ai/) who is trying to keep the library up to date and available to his readers and the wider Python algotrading community.
 - [Join our Community!](https://exchange.ml4trading.io)
 - [Documentation](https://zipline.ml4trading.io)
-
-## Maintenance and new projects
-
-We continue to maintain Zipline Reloaded for bug, security and compatibility fixes.
-Our new feature development focuses on [ML4T Backtest](https://github.com/ml4t/backtest)
-within the [current ML4T libraries](https://www.ml4trading.io/).
-For new projects, we recommend evaluating Backtest through the
-[migration guide](https://www.ml4trading.io/docs/backtest/user-guide/migrate-from-zipline/),
-which includes a runnable strategy and explains differences in data preparation,
-callbacks and execution assumptions. See the
-[Backtest documentation](https://www.ml4trading.io/docs/backtest/) for its supported workflows.
 
 ## Features
 
