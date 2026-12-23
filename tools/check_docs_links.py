@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 
-from ci_paths import comparison, git
+from ci_paths import comparisons, git
 
 
 class Page(HTMLParser):
@@ -62,12 +62,17 @@ def check_local_links(root: Path) -> tuple[list[str], set[str]]:
     return errors, external
 
 
-def introduced_urls(external: set[str], compare: tuple[str, str] | None) -> set[str]:
-    if compare is None:
+def introduced_urls(
+    external: set[str], revisions: list[tuple[str, str]] | None
+) -> set[str]:
+    if revisions is None:
         # Without a reliable baseline, validate all rendered external destinations.
         return external
-    diff = git("diff", "--find-renames", "--unified=0", *compare, "--").decode(
-        errors="replace"
+    diff = "\n".join(
+        git("diff", "--find-renames", "--unified=0", *compare, "--").decode(
+            errors="replace"
+        )
+        for compare in revisions
     )
     additions = "\n".join(
         line[1:]
@@ -97,7 +102,7 @@ def check_external_links(urls: set[str]) -> list[str]:
 
 def main(root: Path) -> int:
     errors, external = check_local_links(root.resolve())
-    added = introduced_urls(external, comparison())
+    added = introduced_urls(external, comparisons())
     errors.extend(check_external_links(added))
     print(f"Checked rendered local links and {len(added)} new external destinations")
     for error in errors:

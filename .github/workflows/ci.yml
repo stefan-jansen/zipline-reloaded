@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ECOSYSTEM_CI_REF: PIN_PENDING
+  ECOSYSTEM_CI_REF: 19a357686bb16cd8b1c2ec7366582f5d47136f57
 
 jobs:
   classify:

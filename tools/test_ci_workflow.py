@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from check_docs_links import check_external_links, check_local_links, introduced_urls
-from ci_paths import changed_paths, comparison, windows_required
+from ci_paths import changed_paths, comparisons, windows_required
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +68,7 @@ class GitHistoryTests(unittest.TestCase):
         try:
             os.chdir(self.repo)
             with patch.dict(os.environ, env):
-                compare = comparison()
+                compare = comparisons()
                 return compare, windows_required(changed_paths(compare))
         finally:
             os.chdir(previous)
@@ -121,6 +121,29 @@ class GitHistoryTests(unittest.TestCase):
         self.assertTrue(self.native(mixed)[1])
         self.assertFalse(self.shared_docs_only(mixed))
 
+    def test_synthetic_merge_includes_platform_changes_in_the_actual_checkout(self):
+        self.git("branch", "base", self.base)
+        (self.repo / "README.md").write_text("# Contributor docs\n")
+        head = self.commit("docs")
+        self.git("switch", "base")
+        (self.repo / "base.txt").write_text("base change\n")
+        base = self.commit("base advances")
+        self.git("merge", "--no-ff", "--no-commit", head)
+        (self.repo / "setup.py").write_text("# merge changes build\n")
+        self.commit("merge checkout")
+        env = self.event_env(head, base)
+        self.assertTrue(self.native(env)[1])
+        self.assertFalse(self.shared_docs_only(env))
+
+    def test_unexpected_checkout_is_conservative(self):
+        (self.repo / "README.md").write_text("# Updated docs\n")
+        head = self.commit("docs")
+        (self.repo / "other.md").write_text("unexpected checkout\n")
+        self.commit("unrelated commit")
+        env = self.event_env(head)
+        self.assertEqual(self.native(env), (None, True))
+        self.assertFalse(self.shared_docs_only(env))
+
     def test_missing_push_baseline_is_code_and_platform_risk(self):
         env = self.event_env(self.base, "0" * 40, "push")
         self.assertEqual(self.native(env), (None, True))
@@ -138,7 +161,7 @@ class GitHistoryTests(unittest.TestCase):
         previous = Path.cwd()
         try:
             os.chdir(self.repo)
-            self.assertEqual(introduced_urls({existing, url}, (base, head)), {url})
+            self.assertEqual(introduced_urls({existing, url}, [(base, head)]), {url})
         finally:
             os.chdir(previous)
 
