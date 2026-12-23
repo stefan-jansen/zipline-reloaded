@@ -1,0 +1,137 @@
+name: Change-specific CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ECOSYSTEM_CI_REF: PIN_PENDING
+
+jobs:
+  classify:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+      windows_required: ${{ steps.windows.outputs.windows_required }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v7
+        with:
+          repository: ml4t/ecosystem
+          ref: ${{ env.ECOSYSTEM_CI_REF }}
+          path: .ecosystem
+          persist-credentials: false
+      - id: paths
+        run: python3 .ecosystem/scripts/ci_policy.py classify
+      - id: windows
+        env:
+          DOCS_ONLY: ${{ steps.paths.outputs.docs_only }}
+        run: python3 tools/ci_paths.py
+      - run: python3 tools/test_ci_workflow.py
+
+  docs:
+    name: Documentation and links
+    needs: classify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install documentation dependencies
+        if: needs.classify.outputs.docs_only == 'true'
+        run: python -m pip install ".[docs]"
+      - name: Build and install distribution
+        if: needs.classify.outputs.docs_only == 'false'
+        run: |
+          python -m pip install build
+          python -m build
+          wheel=(dist/*.whl)
+          python -m pip install "${wheel[0]}[docs]"
+          python -m pip check
+      - name: Render documentation
+        run: sphinx-build -b html docs/source docs/build/html
+      - name: Validate rendered links
+        run: python tools/check_docs_links.py docs/build/html
+
+  linux-oldest:
+    needs: classify
+    if: needs.classify.outputs.docs_only == 'false'
+    uses: ./.github/workflows/ci_native.yml
+    with:
+      os: ubuntu-latest
+      python: "3.11"
+      tox-env: py311-pandas15-numpy1
+
+  linux-newest:
+    needs: classify
+    if: needs.classify.outputs.docs_only == 'false'
+    uses: ./.github/workflows/ci_native.yml
+    with:
+      os: ubuntu-latest
+      python: "3.14"
+      tox-env: py314-pandas23-numpy2
+
+  linux-coverage:
+    needs: classify
+    if: needs.classify.outputs.docs_only == 'false'
+    uses: ./.github/workflows/ci_native.yml
+    with:
+      os: ubuntu-latest
+      python: "3.12"
+      tox-env: py312-pandas222-numpy20
+      quality: true
+    secrets:
+      codecov-token: ${{ secrets.CODECOV_TOKEN }}
+
+  mac-native:
+    needs: classify
+    if: needs.classify.outputs.docs_only == 'false'
+    uses: ./.github/workflows/ci_native.yml
+    with:
+      os: macos-latest
+      python: "3.12"
+      tox-env: py312-pandas222-numpy20
+
+  windows-native:
+    needs: classify
+    if: needs.classify.outputs.docs_only == 'false' && needs.classify.outputs.windows_required == 'true'
+    uses: ./.github/workflows/ci_native.yml
+    with:
+      os: windows-latest
+      python: "3.12"
+      tox-env: py312-pandas222-numpy20
+
+  decision:
+    name: CI decision
+    if: always()
+    needs: [classify, docs, linux-oldest, linux-newest, linux-coverage, mac-native, windows-native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: ml4t/ecosystem
+          ref: ${{ env.ECOSYSTEM_CI_REF }}
+          path: .ecosystem
+          persist-credentials: false
+      - name: Verify required and skipped jobs
+        env:
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          WINDOWS_REQUIRED: ${{ needs.classify.outputs.windows_required }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: bash tools/ci_gate.sh

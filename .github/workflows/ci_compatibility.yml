@@ -1,0 +1,30 @@
+name: Scheduled compatibility
+
+on:
+  schedule:
+    - cron: "35 9 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    uses: ./.github/workflows/ci_native.yml
+    with:
+      os: ubuntu-latest
+      python: ${{ matrix.python }}
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    uses: ./.github/workflows/ci_native.yml
+    with:
+      os: ${{ matrix.os }}
+      python: "3.12"
+      tox-env: py312-pandas222-numpy20
