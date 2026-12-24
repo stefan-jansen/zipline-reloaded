@@ -24,9 +24,7 @@ Then check out to a new branch where you can make your changes:
    $ cd zipline-reloaded
    $ git checkout -b some-short-descriptive-name
 
-If you don't already have them, you'll need some C library dependencies. You can follow the `install guide`__ to get the appropriate dependencies.
-
-__ install.rst
+If you don't already have them, you'll need some C library dependencies. You can follow the :doc:`install guide <install>` to get the appropriate dependencies.
 
 Once you've created and activated a `virtual environment`__
 
