@@ -24,9 +24,22 @@ import numpy as np
 import pandas as pd
 import pytz
 
+from zipline import run_algorithm
+from zipline.api import (
+    get_open_orders,
+    order,
+    record,
+    set_commission,
+    set_slippage,
+    symbol,
+)
 from zipline.assets import Equity, Future
+from zipline.data.bundles import ingest, register, unregister
+from zipline.data.bundles.csvdir import csvdir_equities
 from zipline.data.data_portal import DataPortal
 from zipline.finance.asset_restrictions import NoRestrictions
+from zipline.finance.commission import NoCommission
+from zipline.finance.execution import LimitOrder, MarketOrder, StopLimitOrder
 from zipline.finance.order import Order
 from zipline.finance.slippage import (
     EquitySlippageModel,
@@ -36,6 +49,7 @@ from zipline.finance.slippage import (
     VolatilityVolumeShare,
     VolumeShareSlippage,
     FixedBasisPointsSlippage,
+    FixedSlippage,
 )
 from zipline.protocol import DATASOURCE_TYPE, BarData
 from zipline.testing import (
@@ -51,10 +65,93 @@ from zipline.testing.fixtures import (
     ZiplineTestCase,
 )
 from zipline.utils.classproperty import classproperty
+from zipline.utils.calendar_utils import get_calendar
 import pytest
 import re
 
 TestOrder = namedtuple("TestOrder", "limit direction")
+
+
+@pytest.mark.parametrize("quantity", [10, -10])
+@pytest.mark.parametrize(
+    "style, spread, fill_day, price_offset",
+    [
+        (LimitOrder(100), 2.0, 3, 0),
+        (StopLimitOrder(100, 100), 2.0, 3, 0),
+        (LimitOrder(100), 0.0, 1, 0),
+        (MarketOrder(), 2.0, 1, 1),
+    ],
+)
+def test_fixed_slippage_respects_limit(
+    tmp_path, quantity, style, spread, fill_day, price_offset
+):
+    """Limit orders wait for an eligible fill, even after their triggers fire."""
+    calendar = get_calendar("XNYS")
+    sessions = calendar.sessions_in_range("2019-07-01", "2019-07-05")
+    direction = 1 if quantity > 0 else -1
+    # The first fill opportunity touches the limit. The next bar is worse
+    # even before slippage. Only the final bar can fill at the limit.
+    prices = [100, 100, 100 + direction, 100 - direction]
+    frame = pd.DataFrame(
+        {field: prices for field in ("open", "high", "low", "close")},
+        index=sessions,
+    )
+    frame["volume"] = 100000
+    frame["dividend"] = 0.0
+    frame["split"] = 1.0
+    csvdir = tmp_path / "csv"
+    (csvdir / "daily").mkdir(parents=True)
+    frame.to_csv(csvdir / "daily" / "TRADE.csv", index_label="date")
+    environ = {"ZIPLINE_ROOT": str(tmp_path / "zipline")}
+    name = "fixed-slippage-test"
+    register(
+        name,
+        csvdir_equities(["daily"], str(csvdir)),
+        calendar_name="XNYS",
+        start_session=sessions[0],
+        end_session=sessions[-1],
+    )
+    try:
+        ingest(name, environ=environ, show_progress=False)
+
+        def initialize(context):
+            set_commission(us_equities=NoCommission())
+            set_slippage(us_equities=FixedSlippage(spread))
+            context.placed = False
+
+        def handle_data(context, data):
+            asset = symbol("TRADE")
+            if not context.placed:
+                order(asset, quantity, style=style)
+                context.placed = True
+            record(open_count=len(get_open_orders(asset)))
+
+        perf = run_algorithm(
+            start=sessions[0],
+            end=sessions[-1],
+            initialize=initialize,
+            handle_data=handle_data,
+            capital_base=100000,
+            bundle=name,
+            environ=environ,
+            default_extension=False,
+            trading_calendar=calendar,
+            benchmark_returns=pd.Series(0.0, index=sessions),
+        )
+        fill_price = 100 + direction * price_offset
+        fills = [
+            (day, txn["amount"], txn["price"])
+            for day, txns in enumerate(perf.transactions)
+            for txn in txns
+        ]
+        assert fills == [(fill_day, quantity, fill_price)]
+        assert perf.open_count.tolist() == [1] * fill_day + [0] * (4 - fill_day)
+        expected_cash = [100000] * fill_day + [100000 - quantity * fill_price] * (
+            4 - fill_day
+        )
+        assert perf.ending_cash.tolist() == expected_cash
+    finally:
+        unregister(name)
 
 
 class SlippageTestCase(

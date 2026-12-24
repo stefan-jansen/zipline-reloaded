@@ -13,3 +13,5 @@ Bug Fixes
   a bar's volume between them. Contracts already filled in the bar now count
   against the limit, as in ``VolumeShareSlippage`` and
   ``FixedBasisPointsSlippage``.
+- Fixed ``FixedSlippage`` to leave orders with positive limit prices open
+  when the spread-adjusted fill price would violate their limit.
