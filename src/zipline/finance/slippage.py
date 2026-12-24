@@ -597,7 +597,8 @@ class VolatilityVolumeShare(MarketImpactBase):
 
     def get_txn_volume(self, data, order):
         volume = data.current(order.asset, "volume")
-        return volume * self.volume_limit
+        # The limit applies to everything filled for this asset in the bar.
+        return volume * self.volume_limit - self.volume_for_bar
 
 
 class FixedBasisPointsSlippage(SlippageModel):
