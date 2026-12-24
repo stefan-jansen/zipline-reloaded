@@ -375,6 +375,20 @@ class BundleCoreTestCase(WithInstanceTmpDir, WithDefaultDateBounds, ZiplineTestC
         with pytest.raises(ValueError, match=re.escape(expected_msg)):
             self.load("bundle", timestamp=ts, environ=self.environ)
 
+    def test_load_no_valid_data(self):
+        # A folder that is not named after a timestamp is not an ingestion, so
+        # a bundle that holds nothing else still has no data.
+        self.register("bundle", lambda *args: None)
+
+        pth.ensure_directory(
+            pth.data_path(["bundle", "invalid_folder"], environ=self.environ)
+        )
+
+        ts = pd.Timestamp("2014", tz="UTC")
+        expected_msg = "no data for bundle 'bundle' on or before %s" % ts
+        with pytest.raises(ValueError, match=re.escape(expected_msg)):
+            self.load("bundle", timestamp=ts, environ=self.environ)
+
     def _list_bundle(self):
         return {
             os.path.join(pth.data_path(["bundle", d], environ=self.environ))
@@ -467,6 +481,40 @@ class BundleCoreTestCase(WithInstanceTmpDir, WithDefaultDateBounds, ZiplineTestC
         with pytest.raises(ValueError, match=re.escape(expected_msg)):
             self.load("bundle", timestamp=ts, environ=self.environ)
 
+    def test_load_skips_invalid_folder(self):
+        first = self._empty_ingest()
+        pth.ensure_directory(
+            pth.data_path(["bundle", "my_folder"], environ=self.environ)
+        )
+
+        # ``load`` must ignore the stray folder and use the real ingestion. The
+        # readers are stubbed to return their path because an empty ingestion
+        # holds no readable data.
+        with ExitStack() as stack:
+            for reader in (
+                "AssetFinder",
+                "BcolzDailyBarReader",
+                "BcolzMinuteBarReader",
+                "SQLiteAdjustmentReader",
+            ):
+                stack.enter_context(
+                    mock.patch.object(bundles_core, reader, lambda path: path)
+                )
+            data = self.load("bundle", environ=self.environ)
+
+        assert os.path.dirname(data.asset_finder) == first
+
+    @parameterized.expand(
+        [("unparseable", "my_folder"), ("year", "2000"), ("missing", "NaT")]
+    )
+    def test_ingestions_skip_invalid_folder(self, _case, folder):
+        first = self._empty_ingest()
+        pth.ensure_directory(pth.data_path(["bundle", folder], environ=self.environ))
+
+        ingestions = ingestions_for_bundle("bundle", self.environ)
+
+        assert ingestions == [self._ts_of_run(first)]
+
     def test_clean_keep_last(self):
         first = self._empty_ingest()
 
@@ -517,6 +565,38 @@ class BundleCoreTestCase(WithInstanceTmpDir, WithDefaultDateBounds, ZiplineTestC
         assert (
             self._list_bundle() == set()
         ), "keep_last=0 did not remove the correct number of ingestions"
+
+    @parameterized.expand(
+        [("unparseable", "my_folder"), ("year", "2000"), ("missing", "NaT")]
+    )
+    def test_clean_keeps_invalid_folder(self, _case, folder):
+        # ``clean`` deletes folders permanently, so it must only delete
+        # ingestions. A folder that zipline did not make must stay.
+        first = self._empty_ingest()
+        second = self._empty_ingest()
+        third = self._empty_ingest()
+
+        stray = pth.data_path(["bundle", folder], environ=self.environ)
+        pth.ensure_directory(stray)
+
+        assert self._list_bundle() == {first, second, third, stray}
+
+        assert self.clean("bundle", keep_last=1, environ=self.environ) == {
+            first,
+            second,
+        }
+        assert self._list_bundle() == {third, stray}
+
+    def test_clean_keeps_real_ingestion_beside_newer_timestamped_file(self):
+        first = self._empty_ingest()
+        later = self._ts_of_run(first) + pd.Timedelta(days=1)
+        filename = to_bundle_ingest_dirname(later)
+        stray = pth.data_path(["bundle", filename], environ=self.environ)
+        with open(stray, "w") as stream:
+            stream.write("not an ingestion")
+
+        assert self.clean("bundle", keep_last=1, environ=self.environ) == set()
+        assert self._list_bundle() == {first, stray}
 
     @staticmethod
     def _ts_of_run(run):
