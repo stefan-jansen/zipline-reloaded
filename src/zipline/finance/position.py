@@ -36,6 +36,7 @@ import numpy as np
 import logging
 
 from zipline.assets import Future
+from zipline.finance._split import split_shares
 import zipline.protocol as zp
 
 log = logging.getLogger("Performance")
@@ -103,7 +104,7 @@ class Position:
         # (old_price * ratio = new_price)
 
         # e.g., 33.333
-        raw_share_count = self.amount / float(ratio)
+        raw_share_count = split_shares(self.amount, ratio)
 
         # e.g., 33
         full_share_count = np.trunc(raw_share_count)

@@ -423,6 +423,33 @@ class TestFinance:
         assert 3.33 == asset2_order.limit
         assert 2 == asset2_order.asset
 
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize(
+        "amount, ratio, cost, shares, cash",
+        [(9, 9 / 7, 70, 7, 0), (33, 1.1, 100, 30, 0),
+         (33, 0.55, 200, 60, 0), (8, 9 / 7, 70, 6, 20)],
+    )
+    def test_split_division_roundoff(self, sign, amount, ratio, cost, shares, cash):
+        from zipline.finance.ledger import Ledger
+        from zipline.finance.order import Order
+        from zipline.finance.transaction import Transaction
+
+        sessions = pd.date_range("2006-01-03", periods=3, freq="B", tz="UTC")
+        asset = self.asset_finder.retrieve_asset(1)
+        ledger = Ledger(sessions, 100000.0, "daily")
+        filled = sign * amount
+        order = Order(sessions[0], asset, 2 * filled, filled=filled)
+        ledger.process_transaction(
+            Transaction(asset, filled, sessions[0], float(cost), order.id)
+        )
+        cash_before = ledger.portfolio.cash
+        ledger.process_splits([(asset, ratio)])
+        order.handle_split(ratio)
+        assert ledger.portfolio.positions[asset].amount == sign * shares
+        assert ledger.portfolio.cash - cash_before == sign * cash
+        assert order.filled == sign * shares
+        assert order.open_amount == sign * shares
+
     @pytest.mark.parametrize("amount", [9, -9])
     def test_blotter_drops_orders_a_split_leaves_with_no_shares(self, amount):
         # A reverse split can round an order down to zero shares. Such an
