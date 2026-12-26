@@ -32,10 +32,13 @@ from testfixtures import TempDirectory
 
 import zipline.api
 import zipline.testing.fixtures as zf
+from zipline import run_algorithm
 from zipline.api import FixedSlippage
 from zipline.assets import Asset, Equity, Future
 from zipline.assets.continuous_futures import ContinuousFuture
 from zipline.assets.synthetic import make_jagged_equity_info, make_simple_equity_info
+from zipline.data.bundles import ingest, register, unregister
+from zipline.data.bundles.csvdir import csvdir_equities
 from zipline.errors import (
     AccountControlViolation,
     CannotOrderDelistedAsset,
@@ -54,7 +57,7 @@ from zipline.finance.asset_restrictions import (
     Restriction,
     StaticRestrictions,
 )
-from zipline.finance.commission import PerShare, PerTrade
+from zipline.finance.commission import NoCommission, PerShare, PerTrade
 from zipline.finance.controls import AssetDateBounds
 from zipline.finance.execution import LimitOrder
 from zipline.finance.order import ORDER_STATUS
@@ -129,6 +132,76 @@ import os
 
 # Because test cases appear to reuse some resources.
 _multiprocess_can_split_ = False
+
+
+@pytest.mark.parametrize(
+    "schedule_options, expected_days, expected_fills, expected_cash",
+    [
+        ({}, [1, 2, 3, 5, 8], [(5, 10, 100.0)], 99_000),
+        ({"half_days": False}, [1, 2, 5, 8], [], 100_000),
+    ],
+    ids=["default-includes-early-close", "explicitly-exclude-early-close"],
+)
+def test_daily_schedule_on_early_close(
+    tmp_path, schedule_options, expected_days, expected_fills, expected_cash
+):
+    calendar = get_calendar("XNYS")
+    sessions = calendar.sessions_in_range("2019-07-01", "2019-07-08")
+    daily = tmp_path / "csv" / "daily"
+    daily.mkdir(parents=True)
+    prices = pd.DataFrame(
+        dict(open=100, high=100, low=100, close=100, volume=100_000), index=sessions
+    )
+    prices.to_csv(daily / "TRADE.csv", index_label="date")
+    environ = {"ZIPLINE_ROOT": str(tmp_path / "zipline")}
+    bundle = "daily-schedule-early-close"
+    calls = []
+
+    def callback(context, data):
+        day = zipline.api.get_datetime().day
+        calls.append(day)
+        if day == 3:
+            zipline.api.order(zipline.api.symbol("TRADE"), 10)
+
+    def initialize(context):
+        zipline.api.set_commission(us_equities=NoCommission())
+        zipline.api.set_slippage(us_equities=FixedSlippage(0))
+        zipline.api.schedule_function(callback, **schedule_options)
+
+    register(
+        bundle,
+        csvdir_equities(["daily"], str(daily.parent)),
+        calendar_name="XNYS",
+        start_session=sessions[0],
+        end_session=sessions[-1],
+    )
+    try:
+        ingest(bundle, environ=environ)
+        perf = run_algorithm(
+            start=sessions[0],
+            end=sessions[-1],
+            initialize=initialize,
+            capital_base=100_000,
+            bundle=bundle,
+            environ=environ,
+            default_extension=False,
+            trading_calendar=calendar,
+            data_frequency="daily",
+            benchmark_returns=pd.Series(0.0, index=sessions),
+        )
+    finally:
+        unregister(bundle)
+
+    fills = [
+        (session.day, txn["amount"], txn["price"])
+        for session, transactions in zip(sessions, perf.transactions, strict=True)
+        for txn in transactions
+    ]
+    assert (calls, fills, perf.ending_cash.iloc[-1]) == (
+        expected_days,
+        expected_fills,
+        expected_cash,
+    )
 
 
 class TestRecord(zf.WithMakeAlgo, zf.ZiplineTestCase):
@@ -634,10 +707,10 @@ class TestMiscellaneousAPI(zf.WithMakeAlgo, zf.ZiplineTestCase):
         algo.schedule_function(nop, time_rule=Never() & Always())
 
         event_rule = algo.event_manager._events[1].rule
-        assert isinstance(event_rule, OncePerDay)
+        assert isinstance(event_rule, OncePerDay) == (mode == "minute")
         assert event_rule.cal == algo.trading_calendar
 
-        inner_rule = event_rule.rule
+        inner_rule = event_rule.rule if mode == "minute" else event_rule
         assert isinstance(inner_rule, ComposedRule)
         assert inner_rule.cal == algo.trading_calendar
 

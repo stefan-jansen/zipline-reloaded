@@ -948,8 +948,16 @@ class TradingAlgorithm:
                 allowed_calendars=("[calendars.US_EQUITIES, calendars.US_FUTURES]"),
             )
 
+        # Daily simulations already emit one bar per session. An early close
+        # can put consecutive daily bars less than 24 hours apart.
         self.add_event(
-            make_eventrule(date_rule, time_rule, cal, half_days),
+            make_eventrule(
+                date_rule,
+                time_rule,
+                cal,
+                half_days,
+                once_per_day=self.sim_params.data_frequency == "minute",
+            ),
             func,
         )
 

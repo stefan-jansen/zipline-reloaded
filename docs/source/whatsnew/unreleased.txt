@@ -15,3 +15,5 @@ Bug Fixes
   ``FixedBasisPointsSlippage``.
 - Fixed ``FixedSlippage`` to leave orders with positive limit prices open
   when the spread-adjusted fill price would violate their limit.
+- Fixed daily ``schedule_function`` callbacks being skipped on early-close
+  sessions. Callbacks with ``half_days=False`` still skip those sessions.

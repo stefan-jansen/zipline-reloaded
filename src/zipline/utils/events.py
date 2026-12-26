@@ -793,7 +793,7 @@ def _check_if_not_called(v):
     raise TypeError(msg)
 
 
-def make_eventrule(date_rule, time_rule, cal, half_days=True):
+def make_eventrule(date_rule, time_rule, cal, half_days=True, *, once_per_day=True):
     """
     Constructs an event rule from the factory api.
     """
@@ -805,7 +805,7 @@ def make_eventrule(date_rule, time_rule, cal, half_days=True):
     else:
         inner_rule = date_rule & time_rule & NotHalfDay()
 
-    opd = OncePerDay(rule=inner_rule)
+    rule = OncePerDay(rule=inner_rule) if once_per_day else inner_rule
     # This is where a scheduled function's rule is associated with a calendar.
-    opd.cal = cal
-    return opd
+    rule.cal = cal
+    return rule
