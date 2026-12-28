@@ -27,7 +27,7 @@ from zipline.data.bar_reader import (
     NoDataBeforeDate,
     NoDataOnDate,
 )
-from zipline.data.bcolz_daily_bars import BcolzDailyBarWriter
+from zipline.data.bcolz_daily_bars import BcolzDailyBarReader, BcolzDailyBarWriter
 from zipline.data.hdf5_daily_bars import (
     CLOSE,
     DEFAULT_SCALING_FACTORS,
@@ -648,6 +648,33 @@ class BcolzDailyBarNeverReadAllTestCase(BcolzDailyBarTestCase):
     """
 
     BCOLZ_DAILY_BAR_READ_ALL_THRESHOLD = maxsize
+
+
+@pytest.mark.parametrize("as_table", [False, True], ids=["frame", "ctable"])
+def test_daily_write_preserves_table_on_misordered_dates(tmp_path, as_table):
+    calendar = get_calendar("XNYS")
+    sessions = calendar.sessions_in_range("2019-07-01", "2019-07-08")
+    path = str(tmp_path / "daily")
+    writer = BcolzDailyBarWriter(path, calendar, sessions[0], sessions[-1])
+
+    # A shorter asset lifetime is valid. The two interior dates can be
+    # swapped without changing the count, endpoints or set of sessions.
+    prices = [11, 44, 15, 18]
+    frame = pd.DataFrame(
+        {field: prices for field in ("open", "high", "low", "close")},
+        index=sessions[1:].tz_localize("UTC"),
+    )
+    frame["volume"] = 100000
+    writer.write([(1, frame)])
+    swapped = frame.iloc[[0, 2, 1, 3]]
+    data = writer.to_ctable(swapped, "raise") if as_table else swapped
+    with pytest.raises(AssertionError, match="session order"):
+        writer.write([(1, data)])
+
+    reader = BcolzDailyBarReader(path)
+    with pytest.raises(NoDataBeforeDate):
+        reader.get_value(1, sessions[0], "close")
+    assert [reader.get_value(1, day, "close") for day in sessions[1:]] == prices
 
 
 class BcolzDailyBarWriterMissingDataTestCase(
