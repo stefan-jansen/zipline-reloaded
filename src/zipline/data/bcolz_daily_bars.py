@@ -165,7 +165,9 @@ class BcolzDailyBarWriter:
         """Replace the daily table with all supplied assets and bars.
 
         Each call overwrites the existing table. Include every asset and date
-        that should remain available; this method does not append.
+        that should remain available; this method does not append. Each
+        asset must have one row per trading session in order from its first
+        through its last day.
 
         Parameters
         ----------
@@ -289,25 +291,24 @@ class BcolzDailyBarWriter:
             asset_sessions = sessions[
                 sessions.slice_indexer(asset_first_day, asset_last_day)
             ]
-            if len(table) != len(asset_sessions):
-
-                missing_sessions = asset_sessions.difference(
-                    pd.to_datetime(np.array(table["day"]), unit="s")
-                ).tolist()
-
-                extra_sessions = (
-                    pd.to_datetime(np.array(table["day"]), unit="s")
-                    .difference(asset_sessions)
-                    .tolist()
-                )
+            # The reader indexes rows by session offset. A missing day and
+            # an extra day can cancel out, and a permutation preserves the set.
+            days = pd.to_datetime(np.asarray(table["day"]), unit="s").normalize()
+            if len(table) != len(asset_sessions) or not np.array_equal(
+                days.values, asset_sessions.values
+            ):
+                missing_sessions = asset_sessions.difference(days).tolist()
+                extra_sessions = days.difference(asset_sessions).tolist()
+                if not missing_sessions and not extra_sessions:
+                    raise AssertionError(
+                        f"Daily bars for asset {asset_id} do not match session order."
+                    )
                 raise AssertionError(
                     f"Got {len(table)} rows for daily bars table with "
                     f"first day={asset_first_day.date()}, last "
                     f"day={asset_last_day.date()}, expected {len(asset_sessions)} rows.\n"
                     f"Missing sessions: {missing_sessions}\nExtra sessions: {extra_sessions}"
                 )
-
-            # assert len(table) == len(asset_sessions), (
 
             # Calculate the number of trading days between the first date
             # in the stored data and the first date of **this** asset. This

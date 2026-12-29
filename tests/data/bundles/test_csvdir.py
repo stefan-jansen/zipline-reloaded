@@ -9,7 +9,8 @@ from os.path import (
 
 from zipline.utils.calendar_utils import get_calendar
 
-from zipline.data.bundles import ingest, load, bundles
+from zipline.data.bundles import ingest, load, bundles, register, unregister
+from zipline.data.bundles.csvdir import csvdir_equities
 from zipline.utils.functional import apply
 from zipline.testing.github_actions import skip_on
 
@@ -17,6 +18,58 @@ TEST_RESOURCE_PATH = join(
     dirname(dirname(dirname(realpath(__file__)))),
     "resources",  # zipline_repo/tests
 )
+
+
+@pytest.mark.parametrize(
+    "days",
+    [
+        [1, 2, 4, 5, 8],
+        [1, 2, 2, 5, 8],
+        [1, 2, 3, 5, 8],
+    ],
+    ids=["holiday", "duplicate", "valid"],
+)
+def test_daily_ingest_validates_session_dates(tmp_path, days):
+    calendar = get_calendar("XNYS")
+    sessions = calendar.sessions_in_range("2019-07-01", "2019-07-08")
+    # July 4 is a holiday. Replacing July 3 with it or another July 2
+    # preserves the row count but would assign the third price to July 3.
+    prices = [10, 11, 44, 15, 18]
+    frame = pd.DataFrame(
+        {field: prices for field in ("open", "high", "low", "close")},
+        index=pd.to_datetime([f"2019-07-{day:02d}" for day in days]),
+    )
+    frame["volume"] = 100000
+    frame["dividend"] = 0.0
+    frame["split"] = 1.0
+    csvdir = tmp_path / "csv"
+    (csvdir / "daily").mkdir(parents=True)
+    frame.to_csv(csvdir / "daily" / "TRADE.csv", index_label="date")
+    environ = {"ZIPLINE_ROOT": str(tmp_path / "zipline")}
+    name = "daily-session-dates"
+    register(
+        name,
+        csvdir_equities(["daily"], str(csvdir)),
+        calendar_name="XNYS",
+        start_session=sessions[0],
+        end_session=sessions[-1],
+    )
+    try:
+        if 3 not in days:
+            with pytest.raises(AssertionError, match="Missing sessions:.*2019-07-03"):
+                ingest(name, environ=environ)
+        else:
+            ingest(name, environ=environ)
+            bundle = load(name, environ=environ)
+            asset = bundle.asset_finder.lookup_symbol("TRADE", sessions[0])
+            reader = bundle.equity_daily_bar_reader
+            assert reader.get_value(asset.sid, sessions[2], "close") == 44
+            (close,) = reader.load_raw_arrays(
+                ["close"], sessions[0], sessions[2], [asset]
+            )
+            np.testing.assert_array_equal(close[:, 0], [10, 11, 44])
+    finally:
+        unregister(name)
 
 
 class TestCSVDIRBundle:
