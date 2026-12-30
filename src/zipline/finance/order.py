@@ -18,6 +18,7 @@ from enum import IntEnum
 
 import zipline.protocol as zp
 from zipline.assets import Asset
+from zipline.finance._split import split_shares
 
 from zipline.utils.input_validation import expect_types
 
@@ -228,8 +229,8 @@ class Order:
 
         # Truncate outstanding shares separately so a reverse split cannot
         # create an extra share to trade from a fractional prior fill.
-        remaining = int(self.open_amount / ratio)
-        self.filled = int(self.filled / ratio)
+        remaining = int(split_shares(self.open_amount, ratio))
+        self.filled = int(split_shares(self.filled, ratio))
         self.amount = self.filled + remaining
 
         if self.limit is not None:

@@ -19,29 +19,157 @@ Tests for the zipline.finance package
 from pathlib import Path
 from datetime import datetime, timedelta
 from functools import partial
+from math import inf, nextafter
 import numpy as np
 import pandas as pd
 import pytest
 import pytz
 import zipline.utils.factory as factory
 from testfixtures import TempDirectory
+from zipline import run_algorithm
+from zipline.api import (
+    get_datetime,
+    get_open_orders,
+    order,
+    record,
+    set_commission,
+    set_slippage,
+    symbol,
+)
+from zipline.data.bundles import ingest, register, unregister
 from zipline.data.bcolz_daily_bars import BcolzDailyBarReader, BcolzDailyBarWriter
 from zipline.data.data_portal import DataPortal
 from zipline.data.bcolz_minute_bars import BcolzMinuteBarReader, BcolzMinuteBarWriter
 from zipline.finance.asset_restrictions import NoRestrictions
 from zipline.finance.blotter.simulation_blotter import SimulationBlotter
+from zipline.finance.commission import NoCommission
 from zipline.finance.execution import LimitOrder, MarketOrder
 from zipline.finance.metrics import MetricsTracker
 from zipline.finance.metrics import load as load_metrics_set
-from zipline.finance.slippage import FixedBasisPointsSlippage, FixedSlippage
+from zipline.finance.slippage import (
+    FixedBasisPointsSlippage,
+    FixedSlippage,
+    VolumeShareSlippage,
+)
 from zipline.finance.trading import SimulationParameters
 from zipline.protocol import BarData
 from zipline.testing import write_bcolz_minute_data
+from zipline.utils.calendar_utils import get_calendar
 
 DEFAULT_TIMEOUT = 15  # seconds
 EXTENDED_TIMEOUT = 90
 
 _multiprocess_can_split_ = False
+
+
+@pytest.mark.parametrize("direction", [1, -1], ids=["long", "short"])
+def test_ingested_split_preserves_entitlement_and_partial_order(tmp_path, direction):
+    calendar = get_calendar("XNYS")
+    sessions = calendar.sessions_in_range("2019-07-08", "2019-07-12")
+    quantities = {"WHOLE": 9, "FRACTION": 8}
+    bundle = "split-entitlement-test"
+    environ = {"ZIPLINE_ROOT": str(tmp_path / "zipline")}
+
+    def write_bundle(
+        environ,
+        asset_db_writer,
+        minute_bar_writer,
+        daily_bar_writer,
+        adjustment_writer,
+        calendar,
+        start_session,
+        end_session,
+        cache,
+        show_progress,
+        output_dir,
+    ):
+        asset_db_writer.write(
+            equities=pd.DataFrame(
+                dict(
+                    symbol=list(quantities),
+                    start_date=sessions[0],
+                    end_date=sessions[-1],
+                    exchange="NYSE",
+                )
+            ),
+            exchanges=pd.DataFrame(dict(exchange=["NYSE"], country_code=["US"])),
+        )
+        prices = [70, 70, 90, 90, 90]
+        bars = []
+        for sid, quantity in enumerate(quantities.values()):
+            frame = pd.DataFrame(
+                {field: prices for field in ("open", "high", "low", "close")},
+                index=sessions,
+            )
+            frame["volume"] = [100, 2 * quantity, 0, 100, 100]
+            bars.append((sid, frame))
+        daily_bar_writer.write(bars)
+        adjustment_writer.write(
+            splits=pd.DataFrame(
+                dict(sid=[0, 1], ratio=9 / 7, effective_date=sessions[2])
+            )
+        )
+
+    def initialize(context):
+        set_commission(us_equities=NoCommission())
+        set_slippage(us_equities=VolumeShareSlippage(volume_limit=0.5, price_impact=0))
+
+    def handle_data(context, data):
+        session = get_datetime().tz_localize(None).normalize()
+        for ticker, quantity in quantities.items():
+            asset = symbol(ticker)
+            if session == sessions[0]:
+                order(asset, 2 * direction * quantity)
+            if session == sessions[2]:
+                (pending,) = get_open_orders(asset)
+                record(
+                    **{
+                        ticker: (
+                            context.portfolio.positions[asset].amount,
+                            pending.filled,
+                            pending.amount - pending.filled,
+                        )
+                    }
+                )
+
+    register(
+        bundle,
+        write_bundle,
+        calendar_name="XNYS",
+        start_session=sessions[0],
+        end_session=sessions[-1],
+    )
+    try:
+        ingest(bundle, environ=environ)
+        perf = run_algorithm(
+            start=sessions[0],
+            end=sessions[-1],
+            initialize=initialize,
+            handle_data=handle_data,
+            capital_base=100_000,
+            bundle=bundle,
+            environ=environ,
+            default_extension=False,
+            trading_calendar=calendar,
+            benchmark_returns=pd.Series(0.0, index=sessions),
+        )
+    finally:
+        unregister(bundle)
+
+    first_fills = sorted(
+        (txn["sid"].symbol, txn["amount"]) for txn in perf.transactions.iloc[1]
+    )
+    assert first_fills == [("FRACTION", 8 * direction), ("WHOLE", 9 * direction)]
+    assert (
+        perf.WHOLE.iloc[2],
+        perf.FRACTION.iloc[2],
+        perf.ending_cash.iloc[2] - perf.ending_cash.iloc[1],
+    ) == ((7 * direction,) * 3, (6 * direction,) * 3, 20 * direction)
+    assert perf.transactions.iloc[2] == []
+    last_fills = sorted(
+        (txn["sid"].symbol, txn["amount"]) for txn in perf.transactions.iloc[3]
+    )
+    assert last_fills == [("FRACTION", 6 * direction), ("WHOLE", 7 * direction)]
 
 
 @pytest.fixture(scope="class")
@@ -422,6 +550,68 @@ class TestFinance:
         assert 300 == asset2_order.amount
         assert 3.33 == asset2_order.limit
         assert 2 == asset2_order.asset
+
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize(
+        "amount, ratio, cost, shares, cash",
+        [
+            (9, 9 / 7, 70, 7, 0),
+            (33, 1.1, 100, 30, 0),
+            (33, 0.55, 200, 60, 0),
+            (8, 9 / 7, 70, 6, 20),
+        ],
+    )
+    def test_split_division_roundoff(self, sign, amount, ratio, cost, shares, cash):
+        from zipline.finance.ledger import Ledger
+        from zipline.finance.order import Order
+        from zipline.finance.transaction import Transaction
+
+        sessions = pd.date_range("2006-01-03", periods=3, freq="B", tz="UTC")
+        asset = self.asset_finder.retrieve_asset(1)
+        ledger = Ledger(sessions, 100000.0, "daily")
+        filled = sign * amount
+        order = Order(sessions[0], asset, 2 * filled, filled=filled)
+        ledger.process_transaction(
+            Transaction(asset, filled, sessions[0], float(cost), order.id)
+        )
+        cash_before = ledger.portfolio.cash
+        ledger.process_splits([(asset, ratio)])
+        order.handle_split(ratio)
+        assert ledger.portfolio.positions[asset].amount == sign * shares
+        assert ledger.portfolio.cash - cash_before == sign * cash
+        assert order.filled == sign * shares
+        assert order.open_amount == sign * shares
+
+    @pytest.mark.parametrize("direction", [1, -1], ids=["long", "short"])
+    @pytest.mark.parametrize(
+        "amount, ratio, remaining, cash",
+        [(3, nextafter(3.0, inf), 0, 3), (2**52 + 3, 2.0, 2**51 + 1, 1)],
+        ids=["below-whole-share", "exact-half-share"],
+    )
+    def test_split_near_whole_share_preserves_fractional_entitlement(
+        self, direction, amount, ratio, remaining, cash
+    ):
+        from zipline.finance.ledger import Ledger
+        from zipline.finance.order import Order
+        from zipline.finance.transaction import Transaction
+
+        sessions = pd.date_range("2006-01-03", periods=3, freq="B", tz="UTC")
+        asset = self.asset_finder.retrieve_asset(1)
+        ledger = Ledger(sessions, 100_000, "daily")
+        filled = direction * amount
+        pending = Order(sessions[0], asset, 2 * filled, filled=filled)
+        ledger.process_transaction(
+            Transaction(asset, filled, sessions[0], 1.0, pending.id)
+        )
+        cash_before = ledger.portfolio.cash
+
+        ledger.process_splits([(asset, ratio)])
+        pending.handle_split(ratio)
+
+        position = ledger.portfolio.positions.get(asset)
+        assert (position.amount if position else 0) == direction * remaining
+        assert ledger.portfolio.cash - cash_before == direction * cash
+        assert pending.filled == pending.open_amount == direction * remaining
 
     @pytest.mark.parametrize("amount", [9, -9])
     def test_blotter_drops_orders_a_split_leaves_with_no_shares(self, amount):
