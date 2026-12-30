@@ -423,6 +423,22 @@ class TestLinearWeightedMovingAverage:
         wma2.compute(today, assets, out, data)
         assert_equal(out, np.array([30.0, 31.0, 32.0, 33.0, 34.0]))
 
+    def test_wma_missing_values(self):
+        wma = LinearWeightedMovingAverage(
+            inputs=(USEquityPricing.close,), window_length=20
+        )
+
+        today = pd.Timestamp("2026-01-05")
+        assets = np.arange(3, dtype=np.int64)
+
+        prices = np.full((20, 3), 100.0)
+        prices[:10, 1] = np.nan
+        prices[:, 2] = np.nan
+        out = np.empty(3, dtype=np.float64)
+
+        wma.compute(today, assets, out, prices)
+        assert_equal(out, np.array([100.0, 100.0, np.nan]))
+
 
 class TestTrueRange:
     def test_tr_basic(self):

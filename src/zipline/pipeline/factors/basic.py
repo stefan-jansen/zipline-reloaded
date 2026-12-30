@@ -463,14 +463,17 @@ class LinearWeightedMovingAverage(SingleInputMixin, CustomFactor):
         # Initialize weights array
         weights = arange(1, ndays + 1, dtype=float64_dtype).reshape(ndays, 1)
 
-        # Compute normalizer
-        normalizer = (ndays * (ndays + 1)) / 2
-
         # Weight the data
         weighted_data = data * weights
 
-        # Compute weighted averages
-        out[:] = nansum(weighted_data, axis=0) / normalizer
+        # Compute normalizer using only weights of non-missing observations
+        normalizer = np_sum(np.where(isnan(data), 0.0, weights), axis=0)
+
+        # Compute weighted averages (NaN when all observations are missing)
+        with np_errstate(invalid="ignore", divide="ignore"):
+            out[:] = np.where(
+                normalizer > 0, nansum(weighted_data, axis=0) / normalizer, np.nan
+            )
 
 
 class AnnualizedVolatility(CustomFactor):
