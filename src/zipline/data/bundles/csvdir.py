@@ -160,6 +160,8 @@ def csvdir_bundle(
             _pricing_iter(ddir, symbols, metadata, divs_splits, show_progress),
             show_progress=show_progress,
         )
+        if tframe == "minute":
+            _move_splits_to_sessions(divs_splits, calendar)
 
         # Hardcode the exchange to "CSVDIR" for all assets and (elsewhere)
         # register "CSVDIR" to resolve to the NYSE calendar, because these
@@ -204,6 +206,25 @@ def _empty_divs_splits():
             }
         ),
     }
+
+
+def _move_splits_to_sessions(divs_splits, calendar):
+    """Date splits read from minute bars by session, in place.
+
+    The simulation looks splits up by session label, so one dated by minute
+    would never reach a position. A split that is repeated on several minutes
+    of a session is a single event.
+    """
+    splits = divs_splits["splits"]
+    splits["effective_date"] = pd.DatetimeIndex(
+        [
+            calendar.minute_to_session(dt.tz_localize("UTC"))
+            for dt in splits["effective_date"]
+        ]
+    )
+    divs_splits["splits"] = splits.drop_duplicates(
+        ["sid", "effective_date"], ignore_index=True
+    )
 
 
 def _pricing_iter(csvdir, symbols, metadata, divs_splits, show_progress):
