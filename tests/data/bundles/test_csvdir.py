@@ -76,8 +76,8 @@ def test_daily_ingest_validates_session_dates(tmp_path, days):
         unregister(name)
 
 
-@pytest.mark.parametrize("marked_minutes", [1, 390], ids=["first", "every"])
-def test_minute_ingest_applies_split_to_position(tmp_path, marked_minutes):
+@pytest.mark.parametrize("split_marks", ["first", "every", "conflicting-ratios"])
+def test_minute_ingest_handles_session_splits(tmp_path, split_marks):
     calendar = get_calendar("XNYS")
     sessions = calendar.sessions_in_range("2016-01-04", "2016-01-08")
     split_session = sessions[2]
@@ -91,7 +91,12 @@ def test_minute_ingest_applies_split_to_position(tmp_path, marked_minutes):
     frame["volume"] = 100000
     frame["dividend"] = 0.0
     frame["split"] = 1.0
-    frame.loc[frame.index[days == split_session][:marked_minutes], "split"] = 2.0
+    split_minutes = frame.index[days == split_session]
+    if split_marks == "conflicting-ratios":
+        frame.loc[split_minutes[:2], "split"] = [3.0, 2.0]
+    else:
+        marked = split_minutes if split_marks == "every" else split_minutes[:1]
+        frame.loc[marked, "split"] = 2.0
     csvdir = tmp_path / "csv"
     (csvdir / "minute").mkdir(parents=True)
     frame.to_csv(csvdir / "minute" / "TRADE.csv", index_label="date")
@@ -116,6 +121,10 @@ def test_minute_ingest_applies_split_to_position(tmp_path, marked_minutes):
             context.ordered = True
 
     try:
+        if split_marks == "conflicting-ratios":
+            with pytest.raises(ValueError, match="Conflicting minute split ratios"):
+                ingest(name, environ=environ)
+            return
         ingest(name, environ=environ)
         perf = run_algorithm(
             start=sessions[0],

@@ -212,8 +212,8 @@ def _move_splits_to_sessions(divs_splits, calendar):
     """Date splits read from minute bars by session, in place.
 
     The simulation looks splits up by session label, so one dated by minute
-    would never reach a position. A split that is repeated on several minutes
-    of a session is a single event.
+    would never reach a position. Repeated identical ratios describe one
+    event, and conflicting ratios do not identify a single split.
     """
     splits = divs_splits["splits"]
     splits["effective_date"] = pd.DatetimeIndex(
@@ -222,9 +222,16 @@ def _move_splits_to_sessions(divs_splits, calendar):
             for dt in splits["effective_date"]
         ]
     )
-    divs_splits["splits"] = splits.drop_duplicates(
-        ["sid", "effective_date"], ignore_index=True
-    )
+    session_keys = ["sid", "effective_date"]
+    splits = splits.drop_duplicates([*session_keys, "ratio"], ignore_index=True)
+    conflicts = splits.duplicated(session_keys)
+    if conflicts.any():
+        split = splits.loc[conflicts].iloc[0]
+        raise ValueError(
+            f"Conflicting minute split ratios for sid {split.sid} "
+            f"on session {split.effective_date.date()}"
+        )
+    divs_splits["splits"] = splits
 
 
 def _pricing_iter(csvdir, symbols, metadata, divs_splits, show_progress):
