@@ -1221,6 +1221,43 @@ class TestCashDividends(zf.WithMakeAlgo, zf.ZiplineTestCase):
         assert cash[cash.index < payment_session].iloc[-1] == 99000.0
         assert cash[cash.index >= payment_session].iloc[0] == 99100.0
 
+    @parameterized.expand(
+        [
+            (1, 100),
+            (1, -100),
+            (2, 100),
+            (3, 100),
+        ]
+    )
+    def test_dividend_is_in_daily_pnl(self, sid, quantity):
+        def initialize(algo):
+            algo.ordered = False
+            algo.set_commission(us_equities=PerTrade(0))
+            algo.set_slippage(us_equities=FixedSlippage(0))
+
+        def handle_data(algo, data):
+            if not algo.ordered:
+                algo.order(algo.sid(sid), quantity)
+                algo.ordered = True
+
+        stats = self.run_algorithm(initialize=initialize, handle_data=handle_data)
+
+        # The price falls by the dividend on the ex-date, so the run breaks even.
+        np.testing.assert_allclose(stats["pnl"].sum(), 0, atol=1e-6)
+        np.testing.assert_allclose(
+            stats["pnl"],
+            stats["portfolio_value"].diff().fillna(0),
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            stats["returns"],
+            stats["pnl"] / (stats["starting_cash"] + stats["starting_value"]),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            stats["starting_cash"] + stats["capital_used"], stats["ending_cash"]
+        )
+
 
 class TestBeforeTradingStart(zf.WithMakeAlgo, zf.ZiplineTestCase):
     START_DATE = pd.Timestamp("2016-01-06")

@@ -259,6 +259,9 @@ class MetricsTracker:
         """
         ledger = self._ledger
         ledger.start_of_session(session_label)
+        # Let the metrics record the opening pnl and cash before any dividend
+        # is paid, so that the payment is part of this session's results.
+        self.start_of_session(ledger, session_label, data_portal)
 
         adjustment_reader = data_portal.adjustment_reader
         if adjustment_reader is not None:
@@ -276,8 +279,6 @@ class MetricsTracker:
             cal,
             session_label,
         )
-
-        self.start_of_session(ledger, session_label, data_portal)
 
     def handle_market_close(self, dt, data_portal):
         """Handles the close of the given day.

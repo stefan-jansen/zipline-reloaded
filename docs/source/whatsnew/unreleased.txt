@@ -20,3 +20,7 @@ Bug Fixes
 - Fixed daily bar ingestion assigning prices to the wrong trading sessions.
   The writer now rejects missing, extra, duplicate or out-of-order days even
   when the row count matches the number of sessions.
+- Fixed the daily ``pnl`` and ``starting_cash`` of a session on which a dividend
+  is paid. The payment was counted before the session's opening values were
+  recorded, so ``pnl`` left it out and disagreed with ``returns`` and
+  ``portfolio_value``.
