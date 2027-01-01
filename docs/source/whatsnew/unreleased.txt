@@ -24,3 +24,6 @@ Bug Fixes
   is paid. The payment was counted before the session's opening values were
   recorded, so ``pnl`` left it out and disagreed with ``returns`` and
   ``portfolio_value``.
+- Fixed ``schedule_function`` callbacks in minute simulations being skipped or
+  delayed on the session after a late open, when two sessions open less than 24
+  hours apart.

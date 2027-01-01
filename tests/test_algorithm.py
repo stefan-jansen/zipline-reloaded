@@ -3659,6 +3659,51 @@ class TestAccountControls(zf.WithMakeAlgo, zf.ZiplineTestCase):
         self.check_algo_succeeds(algo)
 
 
+class TestScheduleFunctionAfterLateOpen(zf.WithMakeAlgo, zf.ZiplineTestCase):
+    # XKRX opens at 10:00 on the first session of the year and at 9:00 on the
+    # next one, so less than 24 hours separate the two opens.
+    START_DATE = pd.Timestamp("2018-01-02")
+    END_DATE = pd.Timestamp("2018-01-04")
+
+    SIM_PARAMS_DATA_FREQUENCY = "minute"
+    TRADING_CALENDAR_STRS = ("XKRX",)
+    TRADING_CALENDAR_PRIMARY_CAL = "XKRX"
+    ASSET_FINDER_EQUITY_SIDS = (1,)
+    ASSET_FINDER_COUNTRY_CODE = "KR"
+    BENCHMARK_SID = None
+
+    @parameterized.expand(
+        [
+            ("market_open", zipline.api.time_rules.market_open, "0min"),
+            (
+                "market_open_offset",
+                partial(zipline.api.time_rules.market_open, minutes=30),
+                "29min",
+            ),
+            ("default", lambda: None, "0min"),
+        ]
+    )
+    def test_callback_runs_at_the_same_offset_every_session(
+        self, _name, make_time_rule, offset
+    ):
+        calls = []
+
+        def initialize(context):
+            zipline.api.schedule_function(
+                lambda context, data: calls.append(zipline.api.get_datetime()),
+                time_rule=make_time_rule(),
+            )
+
+        self.make_algo(initialize=initialize).run()
+
+        first_minutes = [
+            self.trading_calendar.session_first_minute(session)
+            for session in self.sim_params.sessions
+        ]
+        assert first_minutes[1] - first_minutes[0] < pd.Timedelta("1D")
+        assert calls == [minute + pd.Timedelta(offset) for minute in first_minutes]
+
+
 class TestFuturesAlgo(zf.WithMakeAlgo, zf.ZiplineTestCase):
     START_DATE = pd.Timestamp("2016-01-06")
     END_DATE = pd.Timestamp("2016-01-07")
