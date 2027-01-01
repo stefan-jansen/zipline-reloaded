@@ -17,6 +17,10 @@ Bug Fixes
   when the spread-adjusted fill price would violate their limit.
 - Fixed daily ``schedule_function`` callbacks being skipped on early-close
   sessions. Callbacks with ``half_days=False`` still skip those sessions.
+- Fixed splits in minute ``csvdir`` bundles never reaching open positions. They
+  were stored under the minute they were read from instead of the session, so
+  the price changed but the share count did not. A split marked on several
+  minutes of a session is stored once. Bundles must be ingested again.
 - Fixed daily bar ingestion assigning prices to the wrong trading sessions.
   The writer now rejects missing, extra, duplicate or out-of-order days even
   when the row count matches the number of sessions.

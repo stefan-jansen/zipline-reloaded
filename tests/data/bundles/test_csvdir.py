@@ -7,6 +7,10 @@ from os.path import (
     realpath,
 )
 
+from zipline import run_algorithm
+from zipline.api import order, set_commission, set_slippage, symbol
+from zipline.finance.commission import PerShare
+from zipline.finance.slippage import FixedSlippage
 from zipline.utils.calendar_utils import get_calendar
 
 from zipline.data.bundles import ingest, load, bundles, register, unregister
@@ -70,6 +74,77 @@ def test_daily_ingest_validates_session_dates(tmp_path, days):
             np.testing.assert_array_equal(close[:, 0], [10, 11, 44])
     finally:
         unregister(name)
+
+
+@pytest.mark.parametrize("split_marks", ["first", "every", "conflicting-ratios"])
+def test_minute_ingest_handles_session_splits(tmp_path, split_marks):
+    calendar = get_calendar("XNYS")
+    sessions = calendar.sessions_in_range("2016-01-04", "2016-01-08")
+    split_session = sessions[2]
+    minutes = calendar.sessions_minutes(sessions[0], sessions[-1])
+    days = minutes.tz_localize(None).normalize()
+    prices = np.where(days < split_session, 100.0, 50.0)
+    frame = pd.DataFrame(
+        {field: prices for field in ("open", "high", "low", "close")},
+        index=minutes.tz_localize(None),
+    )
+    frame["volume"] = 100000
+    frame["dividend"] = 0.0
+    frame["split"] = 1.0
+    split_minutes = frame.index[days == split_session]
+    if split_marks == "conflicting-ratios":
+        frame.loc[split_minutes[:2], "split"] = [3.0, 2.0]
+    else:
+        marked = split_minutes if split_marks == "every" else split_minutes[:1]
+        frame.loc[marked, "split"] = 2.0
+    csvdir = tmp_path / "csv"
+    (csvdir / "minute").mkdir(parents=True)
+    frame.to_csv(csvdir / "minute" / "TRADE.csv", index_label="date")
+    environ = {"ZIPLINE_ROOT": str(tmp_path / "zipline")}
+    name = "minute-split"
+    register(
+        name,
+        csvdir_equities(["minute"], str(csvdir)),
+        calendar_name="XNYS",
+        start_session=sessions[0],
+        end_session=sessions[-1],
+    )
+
+    def initialize(context):
+        context.ordered = False
+        set_commission(us_equities=PerShare(cost=0, min_trade_cost=0))
+        set_slippage(us_equities=FixedSlippage(0))
+
+    def handle_data(context, data):
+        if not context.ordered:
+            order(symbol("TRADE"), 100)
+            context.ordered = True
+
+    try:
+        if split_marks == "conflicting-ratios":
+            with pytest.raises(ValueError, match="Conflicting minute split ratios"):
+                ingest(name, environ=environ)
+            return
+        ingest(name, environ=environ)
+        perf = run_algorithm(
+            start=sessions[0],
+            end=sessions[-1],
+            initialize=initialize,
+            handle_data=handle_data,
+            capital_base=20000,
+            bundle=name,
+            environ=environ,
+            data_frequency="minute",
+            default_extension=False,
+            trading_calendar=calendar,
+            benchmark_returns=pd.Series(0.0, index=sessions),
+        )
+    finally:
+        unregister(name)
+
+    amounts = [positions[0]["amount"] for positions in perf.positions]
+    assert amounts == [100, 100, 200, 200, 200]
+    np.testing.assert_allclose(perf.portfolio_value, 20000)
 
 
 class TestCSVDIRBundle:
