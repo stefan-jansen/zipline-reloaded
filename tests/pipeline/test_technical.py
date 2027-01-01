@@ -247,6 +247,10 @@ class TestFastStochasticOscillator:
 
 
 class TestIchimokuKinkoHyo:
+    def test_negative_chikou_span_length_is_invalid(self):
+        with pytest.raises(ValueError, match="chikou_span_length must be >= 0"):
+            IchimokuKinkoHyo(chikou_span_length=-1)
+
     def test_ichimoku_kinko_hyo(self):
         window_length = 52
         today = pd.Timestamp("2014", tz="utc")

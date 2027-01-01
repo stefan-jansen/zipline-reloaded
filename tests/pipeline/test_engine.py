@@ -42,6 +42,7 @@ from zipline.pipeline.factors import (
     EWMSTD,
     ExponentialWeightedMovingAverage,
     ExponentialWeightedMovingStdDev,
+    IchimokuKinkoHyo,
     MaxDrawdown,
     SimpleMovingAverage,
     VWAP,
@@ -1065,6 +1066,43 @@ class ParameterizedFactorTestCase(
     START_DATE = pd.Timestamp("2015-01-31")
     END_DATE = pd.Timestamp("2015-03-01")
     ASSET_FINDER_COUNTRY_CODE = "??"
+
+    def test_chikou_span_is_anchored_to_the_latest_bar(self):
+        dates = self.dates[:6]
+        inputs = (EquityPricing.high, EquityPricing.low, EquityPricing.close)
+        prices = pd.DataFrame(
+            [[11.0 + i, 21.0 + i, 31.0 + i] for i in range(len(dates))],
+            index=dates,
+            columns=self.sids,
+        )
+        loaders = {column: DataFrameLoader(column, prices) for column in inputs}
+        engine = SimplePipelineEngine(
+            lambda column: loaders[column.unspecialize()],
+            self.asset_finder,
+            default_domain=EquitySessionDomain(self.dates, "??"),
+        )
+        parameters = dict(tenkan_sen_length=2, kijun_sen_length=3)
+        pipeline = Pipeline(
+            columns={
+                "short": IchimokuKinkoHyo(
+                    window_length=3, chikou_span_length=2, **parameters
+                ).chikou_span,
+                "long": IchimokuKinkoHyo(
+                    window_length=6, chikou_span_length=2, **parameters
+                ).chikou_span,
+                "latest": IchimokuKinkoHyo(
+                    window_length=6, chikou_span_length=0, **parameters
+                ).chikou_span,
+                "oldest": IchimokuKinkoHyo(
+                    window_length=6, chikou_span_length=6, **parameters
+                ).chikou_span,
+            }
+        )
+        result = engine.run_pipeline(pipeline, dates[-1], dates[-1])
+        np.testing.assert_array_equal(result["short"], [15.0, 25.0, 35.0])
+        np.testing.assert_array_equal(result["long"], [15.0, 25.0, 35.0])
+        np.testing.assert_array_equal(result["latest"], [16.0, 26.0, 36.0])
+        np.testing.assert_array_equal(result["oldest"], [11.0, 21.0, 31.0])
 
     @classmethod
     def init_class_fixtures(cls):
