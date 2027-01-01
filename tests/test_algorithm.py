@@ -3486,6 +3486,75 @@ class TestTradingControls(zf.WithMakeAlgo, zf.ZiplineTestCase):
         self.run_algorithm(initialize=initialize, handle_data=handle_data)
 
 
+class TestFuturesNotionalControls(zf.WithMakeAlgo, zf.ZiplineTestCase):
+    START_DATE = pd.Timestamp("2006-01-03")
+    END_DATE = pd.Timestamp("2006-01-06")
+
+    SIM_PARAMS_DATA_FREQUENCY = "daily"
+
+    @classmethod
+    def make_futures_info(cls):
+        return pd.DataFrame.from_dict(
+            {
+                1000: {
+                    "symbol": "CLF06",
+                    "root_symbol": "CL",
+                    "start_date": cls.START_DATE,
+                    "end_date": cls.END_DATE,
+                    "auto_close_date": cls.END_DATE + cls.trading_calendar.day,
+                    "exchange": "CMES",
+                    "multiplier": 100,
+                },
+            },
+            orient="index",
+        )
+
+    @classmethod
+    def make_future_minute_bar_data(cls):
+        trading_calendar = cls.trading_calendars[Future]
+        minutes = trading_calendar.sessions_minutes(
+            cls.future_minute_bar_days[0],
+            cls.future_minute_bar_days[-1],
+        )
+        frame = pd.DataFrame(
+            {
+                "open": 2.0,
+                "high": 2.0,
+                "low": 2.0,
+                "close": 2.0,
+                "volume": 100,
+            },
+            index=minutes,
+        )
+        return ((sid, frame) for sid in cls.asset_finder.futures_sids)
+
+    @parameterized.expand(
+        [
+            ("order_size_over_limit", "set_max_order_size", 500.0, True),
+            ("order_size_within_limit", "set_max_order_size", 1000.0, False),
+            ("position_size_over_limit", "set_max_position_size", 500.0, True),
+            ("position_size_within_limit", "set_max_position_size", 1000.0, False),
+        ]
+    )
+    def test_max_notional_includes_the_contract_multiplier(
+        self, name, set_control, max_notional, expect_violation
+    ):
+        # The order below is 3 contracts at 2.0 with a multiplier of 100,
+        # which is 600 of notional, not 6.
+        def initialize(algo):
+            getattr(algo, set_control)(asset=algo.sid(1000), max_notional=max_notional)
+            algo.ordered = False
+
+        def handle_data(algo, data):
+            if not algo.ordered:
+                algo.ordered = True
+                algo.order(algo.sid(1000), 3)
+
+        expected = pytest.raises(TradingControlViolation)
+        with expected if expect_violation else nop_context:
+            self.run_algorithm(initialize=initialize, handle_data=handle_data)
+
+
 class TestAssetDateBounds(zf.WithMakeAlgo, zf.ZiplineTestCase):
     START_DATE = pd.Timestamp("2014-01-02")
     END_DATE = pd.Timestamp("2014-01-03")

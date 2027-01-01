@@ -173,7 +173,8 @@ class MaxOrderSize(TradingControl):
             self.handle_violation(asset, amount, algo_datetime)
 
         current_asset_price = algo_current_data.current(asset, "price")
-        order_value = amount * current_asset_price
+        # A futures contract's notional is its price times its multiplier.
+        order_value = amount * current_asset_price * asset.price_multiplier
 
         too_much_value = (
             self.max_notional is not None and abs(order_value) > self.max_notional
@@ -224,7 +225,8 @@ class MaxPositionSize(TradingControl):
             self.handle_violation(asset, amount, algo_datetime)
 
         current_price = algo_current_data.current(asset, "price")
-        value_post_order = shares_post_order * current_price
+        # A futures contract's notional is its price times its multiplier.
+        value_post_order = shares_post_order * current_price * asset.price_multiplier
 
         too_much_value = (
             self.max_notional is not None and abs(value_post_order) > self.max_notional
