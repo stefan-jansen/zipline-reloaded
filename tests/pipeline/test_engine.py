@@ -44,6 +44,8 @@ from zipline.pipeline.factors import (
     ExponentialWeightedMovingStdDev,
     MaxDrawdown,
     SimpleMovingAverage,
+    VWAP,
+    WeightedAverageValue,
 )
 from zipline.pipeline.filters import CustomFilter
 from zipline.pipeline.loaders.equity_pricing_loader import (
@@ -1142,6 +1144,109 @@ class ParameterizedFactorTestCase(
         # The $50 loss from $100 is larger in percentage terms than
         # the later $60 loss from $200.
         np.testing.assert_allclose(results["drawdown"], [0.5, np.nan, 1.0])
+
+    def test_weighted_average_and_vwap_normalize_over_observed_base_values(self):
+        close = EquityPricing.close
+        volume = EquityPricing.volume
+
+        prices = pd.DataFrame(
+            [
+                [100.0, 100.0, np.nan],
+                [100.0, np.nan, np.nan],
+                [100.0, 100.0, np.nan],
+            ],
+            index=self.dates[:3],
+            columns=self.sids,
+        )
+        volumes = pd.DataFrame(
+            [
+                [100.0, 100.0, 100.0],
+                [500.0, 500.0, 200.0],
+                [100.0, 100.0, 300.0],
+            ],
+            index=self.dates[:3],
+            columns=self.sids,
+        )
+        loaders = {
+            close: DataFrameLoader(close, prices),
+            volume: DataFrameLoader(volume, volumes),
+        }
+        engine = SimplePipelineEngine(
+            lambda column: loaders[column.unspecialize()],
+            self.asset_finder,
+            default_domain=EquitySessionDomain(self.dates, "??"),
+        )
+        session = self.dates[2]
+        results = engine.run_pipeline(
+            Pipeline(
+                columns={
+                    "vwap": VWAP(window_length=3),
+                    "weighted": WeightedAverageValue(
+                        inputs=[close, volume],
+                        window_length=3,
+                    ),
+                }
+            ),
+            session,
+            session,
+        )
+
+        # Complete window, missing middle price with heavy volume, and
+        # all-missing prices with positive volume.
+        expected = [100.0, 100.0, np.nan]
+        np.testing.assert_allclose(results["vwap"], expected, equal_nan=True)
+        np.testing.assert_allclose(results["weighted"], expected, equal_nan=True)
+
+    def test_weighted_average_zero_values_and_zero_observed_weight(self):
+        close = EquityPricing.close
+        volume = EquityPricing.volume
+
+        prices = pd.DataFrame(
+            [
+                [0.0, np.nan, 100.0],
+                [np.nan, np.nan, np.nan],
+                [10.0, np.nan, 200.0],
+            ],
+            index=self.dates[:3],
+            columns=self.sids,
+        )
+        volumes = pd.DataFrame(
+            [
+                [100.0, 100.0, 0.0],
+                [500.0, 200.0, 500.0],
+                [300.0, 300.0, 0.0],
+            ],
+            index=self.dates[:3],
+            columns=self.sids,
+        )
+        loaders = {
+            close: DataFrameLoader(close, prices),
+            volume: DataFrameLoader(volume, volumes),
+        }
+        engine = SimplePipelineEngine(
+            lambda column: loaders[column.unspecialize()],
+            self.asset_finder,
+            default_domain=EquitySessionDomain(self.dates, "??"),
+        )
+        session = self.dates[2]
+        results = engine.run_pipeline(
+            Pipeline(
+                columns={
+                    "weighted": WeightedAverageValue(
+                        inputs=[close, volume],
+                        window_length=3,
+                    ),
+                }
+            ),
+            session,
+            session,
+        )
+
+        # Zero price contributes its weight (7.5), all-missing prices yield NaN,
+        # and zero weight on observed rows with positive weight on missing rows
+        # yields NaN.
+        expected = [7.5, np.nan, np.nan]
+        np.testing.assert_allclose(results["weighted"], expected, equal_nan=True)
 
     def expected_ewma(self, window_length, decay_rate):
         alpha = 1 - decay_rate

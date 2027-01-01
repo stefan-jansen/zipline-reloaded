@@ -129,7 +129,20 @@ class WeightedAverageValue(CustomFactor):
     """
 
     def compute(self, today, assets, out, base, weight):
-        out[:] = nansum(base * weight, axis=0) / nansum(weight, axis=0)
+        valid = ~isnan(base) & ~isnan(weight)
+        safe_base = np.where(valid, base, 0.0)
+        safe_weight = np.where(valid, weight, 0.0)
+
+        weighted_sum = np_sum(safe_base * safe_weight, axis=0)
+        total_weight = np_sum(safe_weight, axis=0)
+        has_valid = valid.any(axis=0)
+
+        with np_errstate(divide="ignore", invalid="ignore"):
+            out[:] = np.where(
+                has_valid & (total_weight != 0),
+                weighted_sum / total_weight,
+                np.nan,
+            )
 
 
 class VWAP(WeightedAverageValue):
