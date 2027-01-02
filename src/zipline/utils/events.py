@@ -585,15 +585,23 @@ class OncePerDay(StatefulRule):
 
         super(OncePerDay, self).__init__(rule)
 
+    def _next_date(self, dt):
+        if self.cal is None:
+            return dt + pd.Timedelta(1, unit="d")
+        # Consecutive sessions can open less than 24 hours apart, for example
+        # after a late open, so use the end of the session instead.
+        session = self.cal.minute_to_session(dt)
+        return self.cal.session_last_minute(session) + pd.Timedelta(1, unit="min")
+
     def should_trigger(self, dt):
         if self.date is None or dt >= self.next_date:
             # initialize or reset for new date
             self.triggered = False
             self.date = dt
 
-            # record the timestamp for the next day, so that we can use it
-            # to know if we've moved to the next day
-            self.next_date = dt + pd.Timedelta(1, unit="d")
+            # record when the next day can start, so that we can use it to
+            # know if we've moved to the next day
+            self.next_date = self._next_date(dt)
 
         if not self.triggered and self.rule.should_trigger(dt):
             self.triggered = True
