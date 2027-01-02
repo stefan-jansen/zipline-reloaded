@@ -1057,6 +1057,63 @@ class ContinuousFuturesTestCase(
             window.loc[pd.Timestamp("2016-01-27 23:01", tz="UTC"), cf.sid] == 1
         ), "Should remain FOOBARG16 on next session."
 
+    def test_history_sid_integer_dtype(self):
+        cf = self.data_portal.asset_finder.create_continuous_future(
+            "FOOBAR", 0, "calendar", None
+        )
+
+        # Daily frequency, daily sid history window.
+        daily_window = self.data_portal.get_history_window(
+            [cf],
+            pd.Timestamp("2016-01-28"),
+            3,
+            "1d",
+            "sid",
+            "daily",
+        )
+        assert daily_window[cf].dtype == np.dtype("int64")
+        assert daily_window.loc[pd.Timestamp("2016-01-26"), cf] == 0
+        assert daily_window.loc[pd.Timestamp("2016-01-27"), cf] == 1
+        assert daily_window.loc[pd.Timestamp("2016-01-28"), cf] == 1
+
+        # Minute data frequency, daily sid history window (includes partial day).
+        minute_daily_window = self.data_portal.get_history_window(
+            [cf],
+            pd.Timestamp("2016-01-27 18:01", tz="US/Eastern").tz_convert("UTC"),
+            3,
+            "1d",
+            "sid",
+            "minute",
+        )
+        assert minute_daily_window[cf].dtype == np.dtype("int64")
+        assert minute_daily_window.loc[pd.Timestamp("2016-01-26"), cf] == 0
+        assert minute_daily_window.loc[pd.Timestamp("2016-01-27"), cf] == 1
+        assert minute_daily_window.loc[pd.Timestamp("2016-01-28"), cf] == 1
+
+        # Minute frequency, minute sid history window.
+        minute_window = self.data_portal.get_history_window(
+            [cf],
+            pd.Timestamp("2016-01-26 18:01", tz="US/Eastern").tz_convert("UTC"),
+            3,
+            "1m",
+            "sid",
+            "minute",
+        )
+        assert minute_window[cf].dtype == np.dtype("int64")
+
+        # Direct ContinuousFutureMinuteBarReader.load_raw_arrays for "sid".
+        minute_reader = self.data_portal._get_pricing_reader("minute")._readers[
+            type(cf)
+        ]
+        (raw_sids,) = minute_reader.load_raw_arrays(
+            ["sid"],
+            pd.Timestamp("2016-01-26 23:00", tz="UTC"),
+            pd.Timestamp("2016-01-26 23:01", tz="UTC"),
+            [cf],
+        )
+        assert raw_sids.dtype == np.dtype("int64")
+        np.testing.assert_array_equal(raw_sids[:, 0], np.array([0, 1], dtype=np.int64))
+
     def test_history_close_session(self):
         cf = self.data_portal.asset_finder.create_continuous_future(
             "FOOBAR", 0, "calendar", None

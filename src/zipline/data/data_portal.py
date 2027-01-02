@@ -806,7 +806,10 @@ class DataPortal:
                 minute_value = self._daily_aggregator.volumes(assets, end_dt)
             elif field_to_use == "sid":
                 minute_value = [
-                    int(self._get_current_contract(asset, end_dt)) for asset in assets
+                    int(contract) if contract is not None else 0
+                    for contract in (
+                        self._get_current_contract(asset, end_dt) for asset in assets
+                    )
                 ]
 
             # append the partial day.
@@ -1036,8 +1039,8 @@ class DataPortal:
         else:
             return_array = np.zeros((bar_count, len(assets)), dtype=dtype)
 
-        if field != "volume":
-            # volumes default to 0, so we don't need to put NaNs in the array
+        if field != "volume" and field != "sid":
+            # volumes and sids default to 0, so we don't need to put NaNs in the array
             return_array = return_array.astype(float64)
             return_array[:] = np.nan
 

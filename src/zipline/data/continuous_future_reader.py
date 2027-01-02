@@ -262,10 +262,12 @@ class ContinuousFutureMinuteBarReader(SessionBarReader):
                     )
 
         for column in columns:
-            if column != "volume":
-                out = np.full(shape, np.nan)
-            else:
+            if column == "sid":
+                out = np.zeros(shape, dtype=np.int64)
+            elif column == "volume":
                 out = np.zeros(shape, dtype=np.uint32)
+            else:
+                out = np.full(shape, np.nan)
             for i, asset in enumerate(assets):
                 partitions = partitions_by_asset[asset]
                 for sid, start, end, start_loc, end_loc in partitions:
