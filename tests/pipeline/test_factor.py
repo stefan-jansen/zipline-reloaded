@@ -19,7 +19,7 @@ from toolz import compose
 from zipline.errors import BadPercentileBounds, UnknownRankMethod
 from zipline.lib.labelarray import LabelArray
 from zipline.lib.normalize import naive_grouped_rowwise_apply as grouped_apply
-from zipline.lib.rank import masked_rankdata_2d
+from zipline.lib.rank import grouped_masked_is_maximal, masked_rankdata_2d
 from zipline.pipeline import Classifier, Factor, Filter, Pipeline
 from zipline.pipeline.data import Column, DataSet, EquityPricing
 from zipline.pipeline.factors import (
@@ -1613,6 +1613,148 @@ class FactorTestCase(BaseUSEquityPipelineTestCase):
             f.clip(-1.0, 1.0, mask=None)
         with pytest.raises(TypeError):
             f.clip(-1.0, 1.0, mask="not_a_filter")
+
+    def test_rank_with_mask_and_ties_through_pipeline_engine(self):
+        f = F()
+        m = Mask()
+
+        input_array = np.array(
+            [
+                [8.0, 12.0, 4.0],
+                [8.0, 8.0, 4.0],
+                [8.0, 8.0, 4.0],
+                [8.0, 12.0, 4.0],
+            ],
+            dtype=float,
+        )
+        mask_data = np.array(
+            [
+                [True, True, False],
+                [True, True, False],
+                [True, True, True],
+                [False, False, False],
+            ],
+            dtype=bool,
+        )
+
+        terms = {
+            f"{method}_{direction}": f.rank(
+                method=method,
+                ascending=(direction == "asc"),
+                mask=m,
+            )
+            for method in ("ordinal", "average", "min", "max", "dense")
+            for direction in ("asc", "desc")
+        }
+
+        expected = {
+            "ordinal_asc": np.array(
+                [
+                    [1.0, 2.0, nan],
+                    [1.0, 2.0, nan],
+                    [2.0, 3.0, 1.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "ordinal_desc": np.array(
+                [
+                    [2.0, 1.0, nan],
+                    [1.0, 2.0, nan],
+                    [1.0, 2.0, 3.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "average_asc": np.array(
+                [
+                    [1.0, 2.0, nan],
+                    [1.5, 1.5, nan],
+                    [2.5, 2.5, 1.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "average_desc": np.array(
+                [
+                    [2.0, 1.0, nan],
+                    [1.5, 1.5, nan],
+                    [1.5, 1.5, 3.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "min_asc": np.array(
+                [
+                    [1.0, 2.0, nan],
+                    [1.0, 1.0, nan],
+                    [2.0, 2.0, 1.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "min_desc": np.array(
+                [
+                    [2.0, 1.0, nan],
+                    [1.0, 1.0, nan],
+                    [1.0, 1.0, 3.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "max_asc": np.array(
+                [
+                    [1.0, 2.0, nan],
+                    [2.0, 2.0, nan],
+                    [3.0, 3.0, 1.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "max_desc": np.array(
+                [
+                    [2.0, 1.0, nan],
+                    [2.0, 2.0, nan],
+                    [2.0, 2.0, 3.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "dense_asc": np.array(
+                [
+                    [1.0, 2.0, nan],
+                    [1.0, 1.0, nan],
+                    [2.0, 2.0, 1.0],
+                    [nan, nan, nan],
+                ]
+            ),
+            "dense_desc": np.array(
+                [
+                    [2.0, 1.0, nan],
+                    [1.0, 1.0, nan],
+                    [1.0, 1.0, 2.0],
+                    [nan, nan, nan],
+                ]
+            ),
+        }
+
+        self.check_terms(
+            terms=terms,
+            initial_workspace={f: input_array, m: mask_data},
+            expected=expected,
+            mask=self.build_mask(np.ones_like(mask_data, dtype=bool)),
+        )
+
+    def test_grouped_masked_is_maximal_validates_mask_shape(self):
+        data = np.array([[1, 3, 2], [4, 2, 5]], dtype=np.int64)
+        groupby = np.array([[0, 0, 1], [0, 1, 1]], dtype=np.int64)
+
+        for bad_mask in (
+            np.ones((1, 2), dtype=np.uint8),
+            np.ones((3, 3), dtype=np.uint8),
+        ):
+            with pytest.raises(
+                AssertionError,
+                match="Misaligned shapes in grouped_masked_is_maximal",
+            ):
+                grouped_masked_is_maximal(data, groupby, bad_mask)
+
+        valid_mask = np.array([[1, 1, 1], [1, 0, 1]], dtype=np.uint8)
+        result = grouped_masked_is_maximal(data, groupby, valid_mask)
+        expected = np.array([[False, True, True], [True, False, True]], dtype=bool)
+        assert_equal(result, expected)
 
 
 class TestTermReprs:
