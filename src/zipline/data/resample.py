@@ -582,8 +582,7 @@ class MinuteResampleSessionBarReader(SessionBarReader):
     def get_last_traded_dt(self, asset, dt):
         last_dt = self._minute_bar_reader.get_last_traded_dt(asset, dt)
         if pd.isnull(last_dt):
-            # todo: this doesn't seem right
-            return self.trading_calendar.first_session
+            return pd.NaT
         return self.trading_calendar.minute_to_session(last_dt)
 
 
