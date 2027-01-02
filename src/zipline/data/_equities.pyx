@@ -15,21 +15,31 @@
 import bcolz
 cimport cython
 from cpython cimport bool
+from cpython.dict cimport PyDict_GetItemWithError
+from cpython.exc cimport PyErr_Occurred
+from cpython.long cimport PyLong_FromSsize_t
+from cpython.number cimport PyNumber_Index
+from cpython.ref cimport PyObject
 
 from numpy import (
-    array,
+    ascontiguousarray,
+    empty,
     float64,
-    full,
+    int64,
     intp,
     uint32,
-    zeros,
 )
 from numpy cimport (
+    PyArray_Check,
+    PyArray_DATA,
     float64_t,
+    import_array,
+    int64_t,
     intp_t,
     ndarray,
     uint32_t,
     uint8_t,
+    uint64_t,
 )
 from libc.math cimport NAN
 ctypedef object carray_t
@@ -37,6 +47,74 @@ ctypedef object ctable_t
 ctypedef object Timestamp_t
 ctypedef object DatetimeIndex_t
 ctypedef object Int64Index_t
+
+import_array()
+
+_PRICE_COLUMNS = frozenset(('open', 'high', 'low', 'close'))
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef inline int _fill_row_slice(
+    dict asset_starts_absolute,
+    dict asset_ends_absolute,
+    dict asset_starts_calendar,
+    intp_t query_start,
+    intp_t query_end,
+    intp_t i,
+    object key_obj,
+    intp_t* first_ptr,
+    intp_t* last_ptr,
+    intp_t* offset_ptr,
+    uint8_t* any_hits,
+) except -1:
+    cdef PyObject* val_ptr = PyDict_GetItemWithError(asset_starts_absolute, key_obj)
+    cdef intp_t asset_start_data
+    cdef intp_t asset_end_data
+    cdef intp_t asset_start_calendar
+    cdef intp_t asset_end_calendar
+    cdef intp_t d1
+    cdef intp_t d2
+
+    if val_ptr == NULL:
+        if PyErr_Occurred():
+            return -1
+        # Unknown asset, leave its slot empty.
+        first_ptr[i] = -1
+        last_ptr[i] = -1
+        offset_ptr[i] = -1
+        return 0
+
+    any_hits[0] = 1
+    asset_start_data = <intp_t>(<object>val_ptr)
+
+    val_ptr = PyDict_GetItemWithError(asset_ends_absolute, key_obj)
+    if val_ptr == NULL:
+        if not PyErr_Occurred():
+            raise KeyError(key_obj)
+        return -1
+    asset_end_data = <intp_t>(<object>val_ptr)
+
+    val_ptr = PyDict_GetItemWithError(asset_starts_calendar, key_obj)
+    if val_ptr == NULL:
+        if not PyErr_Occurred():
+            raise KeyError(key_obj)
+        return -1
+    asset_start_calendar = <intp_t>(<object>val_ptr)
+
+    asset_end_calendar = (
+        asset_start_calendar + (asset_end_data - asset_start_data)
+    )
+
+    d1 = query_start - asset_start_calendar
+    first_ptr[i] = asset_start_data + (d1 if d1 > 0 else 0)
+
+    d2 = asset_end_calendar - query_end
+    last_ptr[i] = asset_end_data - (d2 if d2 > 0 else 0)
+
+    d2 = asset_start_calendar - query_start
+    offset_ptr[i] = d2 if d2 > 0 else 0
+    return 0
 
 
 @cython.boundscheck(False)
@@ -85,60 +163,340 @@ cpdef _compute_row_slices(dict asset_starts_absolute,
     cdef:
         intp_t nassets = len(requested_assets)
 
-        # For each sid, we need to compute the following:
-        ndarray[dtype=intp_t, ndim=1] first_row_a = full(nassets, -1, dtype=intp)
-        ndarray[dtype=intp_t, ndim=1] last_row_a = full(nassets, -1, dtype=intp)
-        ndarray[dtype=intp_t, ndim=1] offset_a = full(nassets, -1, dtype=intp)
+        ndarray[dtype=intp_t, ndim=1] first_row_a = empty(nassets, dtype=intp)
+        ndarray[dtype=intp_t, ndim=1] last_row_a = empty(nassets, dtype=intp)
+        ndarray[dtype=intp_t, ndim=1] offset_a = empty(nassets, dtype=intp)
 
-        # Loop variables.
+        intp_t* first_ptr = <intp_t*>PyArray_DATA(first_row_a)
+        intp_t* last_ptr = <intp_t*>PyArray_DATA(last_row_a)
+        intp_t* offset_ptr = <intp_t*>PyArray_DATA(offset_a)
+
+        object raw_values = None
+        ndarray arr
+        const int64_t* sids_ptr = NULL
         intp_t i
-        intp_t asset
-        intp_t asset_start_data
-        intp_t asset_end_data
-        intp_t asset_start_calendar
-        intp_t asset_end_calendar
+        int64_t asset
+        object asset_obj
+        object key_obj
 
         # Flag to check whether we should raise an error because we don't know
         # about any of the requested sids.
         uint8_t any_hits = 0
 
-    for i, asset in enumerate(requested_assets):
-        if asset not in asset_starts_absolute:
-            # This is an unknown asset, leave its slot empty.
-            continue
+    # Fast path: read raw int64 sids directly without Python iteration/boxing.
+    if PyArray_Check(requested_assets):
+        arr = <ndarray>requested_assets
+        if arr.dtype == int64 and arr.flags.c_contiguous:
+            sids_ptr = <const int64_t*>PyArray_DATA(arr)
+    else:
+        try:
+            raw_values = requested_assets._values
+        except AttributeError:
+            raw_values = None
+        if raw_values is not None and PyArray_Check(raw_values):
+            arr = <ndarray>raw_values
+            if arr.dtype == int64 and arr.flags.c_contiguous:
+                sids_ptr = <const int64_t*>PyArray_DATA(arr)
 
-        any_hits = 1
-
-        asset_start_data = asset_starts_absolute[asset]
-        asset_end_data = asset_ends_absolute[asset]
-        asset_start_calendar = asset_starts_calendar[asset]
-        asset_end_calendar = (
-            asset_start_calendar + (asset_end_data - asset_start_data)
-        )
-
-        # If the asset started during the query, then start with the asset's
-        # first row.
-        # Otherwise start with the asset's first row + the number of rows
-        # before the query on which the asset existed.
-        first_row_a[i] = (
-            asset_start_data + max(0, (query_start - asset_start_calendar))
-        )
-        # If the asset ended during the query, the end with the asset's last
-        # row.
-        # Otherwise, end with the asset's last row minus the number of rows
-        # after the query for which the asset
-        last_row_a[i] = (
-            asset_end_data - max(0, asset_end_calendar - query_end)
-        )
-        # If the asset existed on or before the query, no offset.
-        # Otherwise, offset by the number of rows in the query in which the
-        # asset did not yet exist.
-        offset_a[i] = max(0, asset_start_calendar - query_start)
+    if sids_ptr != NULL:
+        for i in range(nassets):
+            asset = sids_ptr[i]
+            key_obj = PyLong_FromSsize_t(asset)
+            if (
+                _fill_row_slice(
+                    asset_starts_absolute,
+                    asset_ends_absolute,
+                    asset_starts_calendar,
+                    query_start,
+                    query_end,
+                    i,
+                    key_obj,
+                    first_ptr,
+                    last_ptr,
+                    offset_ptr,
+                    &any_hits,
+                )
+                < 0
+            ):
+                raise
+    else:
+        for i, asset_obj in enumerate(requested_assets):
+            key_obj = PyNumber_Index(asset_obj)
+            if (
+                _fill_row_slice(
+                    asset_starts_absolute,
+                    asset_ends_absolute,
+                    asset_starts_calendar,
+                    query_start,
+                    query_end,
+                    i,
+                    key_obj,
+                    first_ptr,
+                    last_ptr,
+                    offset_ptr,
+                    &any_hits,
+                )
+                < 0
+            ):
+                raise
 
     if not any_hits:
         raise ValueError('At least one valid asset id is required.')
 
     return first_row_a, last_row_a, offset_a
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef inline void _scatter_single_price_float64(
+    float64_t* out_ptr,
+    const uint32_t* raw_ptr,
+    intp_t count,
+    intp_t nassets,
+    intp_t asset_col,
+    intp_t off,
+    intp_t ndays,
+) noexcept nogil:
+    cdef:
+        intp_t d
+        intp_t start_d = 0
+        intp_t end_d
+        uint32_t v
+
+    if off < 0:
+        start_d = -off
+        off = 0
+    end_d = off + (count - start_d)
+    if end_d > ndays:
+        end_d = ndays
+    for d in range(off, end_d):
+        v = raw_ptr[start_d + (d - off)]
+        out_ptr[d * nassets + asset_col] = ((<float64_t>v) * 0.001) if v != 0 else NAN
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef inline void _scatter_single_uint32(
+    uint32_t* out_ptr,
+    const uint32_t* raw_ptr,
+    intp_t count,
+    intp_t nassets,
+    intp_t asset_col,
+    intp_t off,
+    intp_t ndays,
+) noexcept nogil:
+    cdef:
+        intp_t d
+        intp_t start_d = 0
+        intp_t end_d
+
+    if off < 0:
+        start_d = -off
+        off = 0
+    end_d = off + (count - start_d)
+    if end_d > ndays:
+        end_d = ndays
+    for d in range(off, end_d):
+        out_ptr[d * nassets + asset_col] = raw_ptr[start_d + (d - off)]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef void _scatter_price_float64(
+    float64_t* out_ptr,
+    const uint32_t* raw_ptr,
+    intp_t raw_base,
+    intp_t ndays,
+    intp_t nassets,
+    const intp_t* first_ptr,
+    const intp_t* last_ptr,
+    const intp_t* off_ptr,
+) noexcept nogil:
+    cdef:
+        intp_t a = 0
+        intp_t block_end
+        intp_t b
+        intp_t k
+        intp_t d
+        intp_t fr
+        intp_t lr
+        intp_t off
+        intp_t end_d
+        intp_t min_off
+        intp_t max_end
+        uint8_t all_full
+        uint32_t v
+        float64_t* dst
+        uint64_t off_b[8]
+        uint64_t len_b[8]
+        intp_t row_off_b[8]
+
+    while a < nassets:
+        block_end = a + 8
+        if block_end > nassets:
+            block_end = nassets
+        b = block_end - a
+
+        all_full = 1
+        min_off = ndays
+        max_end = 0
+
+        for k in range(b):
+            fr = first_ptr[a + k]
+            lr = last_ptr[a + k]
+            if fr != -1 and fr <= lr:
+                off = off_ptr[a + k]
+                if off < 0:
+                    off = 0
+                end_d = off + (lr - fr + 1)
+                if end_d > ndays:
+                    end_d = ndays
+                if end_d > off:
+                    off_b[k] = <uint64_t>off
+                    len_b[k] = <uint64_t>(end_d - off)
+                    row_off_b[k] = (fr - raw_base) - off
+                    if off < min_off:
+                        min_off = off
+                    if end_d > max_end:
+                        max_end = end_d
+                    if off != 0 or end_d != ndays:
+                        all_full = 0
+                    continue
+            all_full = 0
+            off_b[k] = <uint64_t>ndays
+            len_b[k] = 0
+            row_off_b[k] = 0
+
+        if all_full:
+            for d in range(ndays):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    v = raw_ptr[row_off_b[k] + d]
+                    dst[k] = ((<float64_t>v) * 0.001) if v != 0 else NAN
+        elif max_end == 0:
+            for d in range(ndays):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    dst[k] = NAN
+        else:
+            for d in range(min_off):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    dst[k] = NAN
+
+            for d in range(min_off, max_end):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    if (<uint64_t>d - off_b[k]) < len_b[k]:
+                        v = raw_ptr[row_off_b[k] + d]
+                        dst[k] = ((<float64_t>v) * 0.001) if v != 0 else NAN
+                    else:
+                        dst[k] = NAN
+
+            for d in range(max_end, ndays):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    dst[k] = NAN
+
+        a = block_end
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef void _scatter_uint32(
+    uint32_t* out_ptr,
+    const uint32_t* raw_ptr,
+    intp_t raw_base,
+    intp_t ndays,
+    intp_t nassets,
+    const intp_t* first_ptr,
+    const intp_t* last_ptr,
+    const intp_t* off_ptr,
+) noexcept nogil:
+    cdef:
+        intp_t a = 0
+        intp_t block_end
+        intp_t b
+        intp_t k
+        intp_t d
+        intp_t fr
+        intp_t lr
+        intp_t off
+        intp_t end_d
+        intp_t min_off
+        intp_t max_end
+        uint8_t all_full
+        uint32_t* dst
+        uint64_t off_b[16]
+        uint64_t len_b[16]
+        intp_t row_off_b[16]
+
+    while a < nassets:
+        block_end = a + 16
+        if block_end > nassets:
+            block_end = nassets
+        b = block_end - a
+
+        all_full = 1
+        min_off = ndays
+        max_end = 0
+
+        for k in range(b):
+            fr = first_ptr[a + k]
+            lr = last_ptr[a + k]
+            if fr != -1 and fr <= lr:
+                off = off_ptr[a + k]
+                if off < 0:
+                    off = 0
+                end_d = off + (lr - fr + 1)
+                if end_d > ndays:
+                    end_d = ndays
+                if end_d > off:
+                    off_b[k] = <uint64_t>off
+                    len_b[k] = <uint64_t>(end_d - off)
+                    row_off_b[k] = (fr - raw_base) - off
+                    if off < min_off:
+                        min_off = off
+                    if end_d > max_end:
+                        max_end = end_d
+                    if off != 0 or end_d != ndays:
+                        all_full = 0
+                    continue
+            all_full = 0
+            off_b[k] = <uint64_t>ndays
+            len_b[k] = 0
+            row_off_b[k] = 0
+
+        if all_full:
+            for d in range(ndays):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    dst[k] = raw_ptr[row_off_b[k] + d]
+        elif max_end == 0:
+            for d in range(ndays):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    dst[k] = 0
+        else:
+            for d in range(min_off):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    dst[k] = 0
+
+            for d in range(min_off, max_end):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    if (<uint64_t>d - off_b[k]) < len_b[k]:
+                        dst[k] = raw_ptr[row_off_b[k] + d]
+                    else:
+                        dst[k] = 0
+
+            for d in range(max_end, ndays):
+                dst = out_ptr + d * nassets + a
+                for k in range(b):
+                    dst[k] = 0
+
+        a = block_end
 
 
 @cython.boundscheck(False)
@@ -163,10 +521,10 @@ cpdef _read_bcolz_data(ctable_t table,
 
     first_rows : ndarray[intp]
     last_rows : ndarray[intp]
-    offsets : ndarray[intp
+    offsets : ndarray[intp]
         Arrays in the format returned by _compute_row_slices.
     read_all : bool
-        Whether to read_all sid data at once, or to read a silce from the
+        Whether to read_all sid data at once, or to read a slice from the
         carray for each sid.
 
     Returns
@@ -175,69 +533,206 @@ cpdef _read_bcolz_data(ctable_t table,
         A 2D array of shape `shape` for each column in `columns`.
     """
     cdef:
-        int nassets
+        intp_t ndays = shape[0]
+        intp_t nassets = shape[1]
+        intp_t n_first = len(first_rows)
         str column_name
         carray_t carray
-        ndarray[dtype=uint32_t, ndim=1] raw_data
-        ndarray[dtype=uint32_t, ndim=2] outbuf
-        ndarray[dtype=uint8_t, ndim=2, cast=True] where_nan
-        ndarray[dtype=float64_t, ndim=2] outbuf_as_float
+        ndarray first_arr
+        ndarray last_arr
+        ndarray off_arr
+        ndarray raw_data = None
+        ndarray outbuf
+        const intp_t* first_ptr
+        const intp_t* last_ptr
+        const intp_t* off_ptr
         intp_t asset
-        intp_t out_idx
-        intp_t raw_idx
+        intp_t single_asset = -1
         intp_t first_row
         intp_t last_row
-        intp_t offset
+        intp_t min_row = -1
+        intp_t max_row = -1
+        intp_t n_valid = 0
+        intp_t chunklen
+        intp_t total_len
+        intp_t start_chunk
+        intp_t end_chunk
+        intp_t n_span
+        intp_t slice_start = 0
+        intp_t slice_end = 0
+        intp_t raw_base = 0
+        uint8_t is_price
+        uint8_t coalesce_chunks
+        uint8_t single_slice
         list results = []
 
-    ndays = shape[0]
-    nassets = shape[1]
-    if not nassets== len(first_rows) == len(last_rows) == len(offsets):
+    if not nassets == n_first == len(last_rows) == len(offsets):
         raise ValueError("Incompatible index arrays.")
 
+    if ndays == 0 or nassets == 0:
+        for column_name in columns:
+            if column_name in _PRICE_COLUMNS:
+                results.append(empty((ndays, nassets), dtype=float64))
+            else:
+                results.append(empty((ndays, nassets), dtype=uint32))
+        return results
+
+    first_arr = ascontiguousarray(first_rows, dtype=intp)
+    last_arr = ascontiguousarray(last_rows, dtype=intp)
+    off_arr = ascontiguousarray(offsets, dtype=intp)
+    first_ptr = <const intp_t*>PyArray_DATA(first_arr)
+    last_ptr = <const intp_t*>PyArray_DATA(last_arr)
+    off_ptr = <const intp_t*>PyArray_DATA(off_arr)
+
+    # Inspect index ranges once across all requested columns.
+    for asset in range(nassets):
+        first_row = first_ptr[asset]
+        if first_row != -1:
+            last_row = last_ptr[asset]
+            if first_row <= last_row:
+                if n_valid == 0:
+                    min_row = first_row
+                    max_row = last_row
+                    single_asset = asset
+                else:
+                    if first_row < min_row:
+                        min_row = first_row
+                    if last_row > max_row:
+                        max_row = last_row
+                n_valid += 1
+
     for column_name in columns:
-        outbuf = zeros(shape=shape, dtype=uint32)
-        if read_all:
-            raw_data = table[column_name][:]
+        is_price = 1 if column_name in _PRICE_COLUMNS else 0
+        outbuf = empty((ndays, nassets), dtype=float64 if is_price else uint32)
+        raw_data = None
 
-            for asset in range(nassets):
-                first_row = first_rows[asset]
-                if first_row == -1:
-                    # This is an unknown asset, leave its slot empty.
-                    continue
-
-                last_row = last_rows[asset]
-                offset = offsets[asset]
-
-                if first_row <= last_row:
-                    outbuf[offset:offset + (last_row + 1 - first_row), asset] =\
-                        raw_data[first_row:last_row + 1]
-                else:
-                    continue
-        else:
+        if n_valid > 0:
             carray = table[column_name]
+            raw_base = 0
+            single_slice = 0
+            coalesce_chunks = 0
 
-            for asset in range(nassets):
-                first_row = first_rows[asset]
-                if first_row == -1:
-                    # This is an unknown asset, leave its slot empty.
-                    continue
+            if read_all:
+                raw_data = carray[:]
+            else:
+                chunklen = getattr(carray, 'chunklen', 0)
+                total_len = len(carray)
+                if chunklen > 0 and n_valid > 1:
+                    start_chunk = min_row // chunklen
+                    end_chunk = max_row // chunklen
+                    n_span = end_chunk - start_chunk + 1
+                    if n_span < n_valid:
+                        coalesce_chunks = 1
+                        slice_start = start_chunk * chunklen
+                        slice_end = (end_chunk + 1) * chunklen
+                        if slice_end > total_len:
+                            slice_end = total_len
 
-                last_row = last_rows[asset]
-                offset = offsets[asset]
-                out_start = offset
-                out_end = (last_row - first_row) + offset + 1
-                if first_row <= last_row:
-                    outbuf[offset:offset + (last_row + 1 - first_row), asset] =\
-                        carray[first_row:last_row + 1]
+                if coalesce_chunks:
+                    raw_data = carray[slice_start:slice_end]
+                    raw_base = slice_start
+                elif n_valid == 1:
+                    # Single valid asset: read its exact slice and scatter only it.
+                    if is_price:
+                        outbuf.fill(NAN)
+                    else:
+                        outbuf.fill(0)
+                    raw_data = carray[min_row:max_row + 1]
+                    if not PyArray_Check(raw_data) or (<ndarray>raw_data).dtype != uint32 or not (<ndarray>raw_data).flags.c_contiguous:
+                        raw_data = ascontiguousarray(raw_data, dtype=uint32)
+                    with nogil:
+                        if is_price:
+                            _scatter_single_price_float64(
+                                <float64_t*>PyArray_DATA(outbuf),
+                                <const uint32_t*>PyArray_DATA(raw_data),
+                                max_row - min_row + 1,
+                                nassets,
+                                single_asset,
+                                off_ptr[single_asset],
+                                ndays,
+                            )
+                        else:
+                            _scatter_single_uint32(
+                                <uint32_t*>PyArray_DATA(outbuf),
+                                <const uint32_t*>PyArray_DATA(raw_data),
+                                max_row - min_row + 1,
+                                nassets,
+                                single_asset,
+                                off_ptr[single_asset],
+                                ndays,
+                            )
+                    raw_data = None
+                    single_slice = 1
                 else:
-                    continue
+                    # Scattered slices across more chunks than valid assets.
+                    if is_price:
+                        outbuf.fill(NAN)
+                    else:
+                        outbuf.fill(0)
+                    for asset in range(nassets):
+                        first_row = first_ptr[asset]
+                        if first_row == -1:
+                            continue
+                        last_row = last_ptr[asset]
+                        if first_row <= last_row:
+                            raw_data = carray[first_row:last_row + 1]
+                            if not PyArray_Check(raw_data) or (<ndarray>raw_data).dtype != uint32 or not (<ndarray>raw_data).flags.c_contiguous:
+                                raw_data = ascontiguousarray(raw_data, dtype=uint32)
+                            with nogil:
+                                if is_price:
+                                    _scatter_single_price_float64(
+                                        <float64_t*>PyArray_DATA(outbuf),
+                                        <const uint32_t*>PyArray_DATA(raw_data),
+                                        last_row - first_row + 1,
+                                        nassets,
+                                        asset,
+                                        off_ptr[asset],
+                                        ndays,
+                                    )
+                                else:
+                                    _scatter_single_uint32(
+                                        <uint32_t*>PyArray_DATA(outbuf),
+                                        <const uint32_t*>PyArray_DATA(raw_data),
+                                        last_row - first_row + 1,
+                                        nassets,
+                                        asset,
+                                        off_ptr[asset],
+                                        ndays,
+                                    )
+                    raw_data = None
+                    single_slice = 1
 
-        if column_name in {'open', 'high', 'low', 'close'}:
-            where_nan = (outbuf == 0)
-            outbuf_as_float = outbuf.astype(float64) * .001
-            outbuf_as_float[where_nan] = NAN
-            results.append(outbuf_as_float)
+            if not single_slice and raw_data is not None:
+                if not PyArray_Check(raw_data) or (<ndarray>raw_data).dtype != uint32 or not (<ndarray>raw_data).flags.c_contiguous:
+                    raw_data = ascontiguousarray(raw_data, dtype=uint32)
+                if is_price:
+                    _scatter_price_float64(
+                        <float64_t*>PyArray_DATA(outbuf),
+                        <const uint32_t*>PyArray_DATA(raw_data),
+                        raw_base,
+                        ndays,
+                        nassets,
+                        first_ptr,
+                        last_ptr,
+                        off_ptr,
+                    )
+                else:
+                    _scatter_uint32(
+                        <uint32_t*>PyArray_DATA(outbuf),
+                        <const uint32_t*>PyArray_DATA(raw_data),
+                        raw_base,
+                        ndays,
+                        nassets,
+                        first_ptr,
+                        last_ptr,
+                        off_ptr,
+                    )
+                raw_data = None
         else:
-            results.append(outbuf)
+            if is_price:
+                outbuf.fill(NAN)
+            else:
+                outbuf.fill(0)
+
+        results.append(outbuf)
     return results
