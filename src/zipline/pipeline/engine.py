@@ -59,6 +59,7 @@ implements the following algorithm for executing pipelines:
 from abc import ABC, abstractmethod
 from functools import partial
 
+import numpy as np
 import pandas as pd
 from numpy import arange, array
 from toolz import groupby
@@ -67,7 +68,7 @@ from zipline.errors import NoFurtherDataError
 from zipline.lib.adjusted_array import ensure_adjusted_array, ensure_ndarray
 from zipline.utils.date_utils import compute_date_range_chunks
 from zipline.utils.input_validation import expect_types
-from zipline.utils.numpy_utils import as_column, repeat_first_axis, repeat_last_axis
+from zipline.utils.numpy_utils import as_column
 from zipline.utils.pandas_utils import categorical_df_concat, explode
 from zipline.utils.string_formatting import bulleted_list
 
@@ -739,33 +740,69 @@ class SimplePipelineEngine(PipelineEngine):
         If mask[date, asset] is True, then result.loc[(date, asset), colname]
         will contain the value of data[colname][date, asset].
         """
-        if not mask.any():
-            # Manually handle the empty DataFrame case. This is a workaround
-            # to pandas failing to tz_localize an empty dataframe with a
-            # MultiIndex. It also saves us the work of applying a known-empty
-            # mask to each array.
-            #
-            # Slicing `dates` here to preserve pandas metadata.
-            empty_dates = dates[:0]
-            empty_assets = array([], dtype=object)
-            return pd.DataFrame(
-                data={name: array([], dtype=arr.dtype) for name, arr in data.items()},
-                index=pd.MultiIndex.from_arrays([empty_dates, empty_assets]),
-            )
-        # if "open_instance" in data.keys():
-        #     data["open_instance"].tofile("../../open_instance.dat")
-        final_columns = {}
-        for name in data:
-            # Each term that computed an output has its postprocess method
-            # called on the filtered result.
-            #
-            # Using this to convert np.records to tuples
-            final_columns[name] = terms[name].postprocess(data[name][mask])
+        ndates = len(dates)
+        nassets = len(assets)
+        flat_idx = None
+        if _is_c_contiguous(mask):
+            if mask.dtype == np.bool_ and mask.size > 0 and mask.all():
+                all_true = True
+                date_labels = np.repeat(np.arange(ndates, dtype=np.intp), nassets)
+                asset_labels = np.tile(np.arange(nassets, dtype=np.intp), ndates)
+            else:
+                all_true = False
+                flat_idx = np.flatnonzero(mask)
+                if flat_idx.size == 0:
+                    # Manually handle the empty DataFrame case. This is a
+                    # workaround to pandas failing to tz_localize an empty
+                    # dataframe with a MultiIndex. It also saves us the work of
+                    # applying a known-empty mask to each array.
+                    #
+                    # Slicing `dates` here to preserve pandas metadata.
+                    return _empty_narrow_dataframe(dates, data)
 
-        resolved_assets = array(self._finder.retrieve_all(assets))
-        index = _pipeline_output_index(dates, resolved_assets, mask)
+            final_columns = {
+                # Each term that computed an output has its postprocess method
+                # called on the filtered result (e.g., converting np.records to
+                # tuples).
+                name: terms[name].postprocess(
+                    _extract_masked_column(
+                        arr,
+                        mask,
+                        flat_idx=flat_idx,
+                        all_true=all_true,
+                    )
+                )
+                for name, arr in data.items()
+            }
+
+            if not all_true:
+                date_labels, asset_labels = np.divmod(flat_idx, nassets)
+                del flat_idx
+        else:
+            date_labels, asset_labels = np.nonzero(mask)
+            if date_labels.size == 0:
+                return _empty_narrow_dataframe(dates, data)
+
+            final_columns = {
+                name: terms[name].postprocess(arr[mask]) for name, arr in data.items()
+            }
+
+        resolved_assets = pd.Index(
+            self._finder.retrieve_all(assets),
+            dtype=object,
+            copy=False,
+        )
+        index = _multiindex_from_codes(
+            dates,
+            resolved_assets,
+            date_labels,
+            asset_labels,
+        )
+        del date_labels, asset_labels
         return pd.DataFrame(
-            data=final_columns, index=index, columns=final_columns.keys()
+            data=final_columns,
+            index=index,
+            columns=final_columns.keys(),
         )
 
     def _validate_compute_chunk_params(self, graph, dates, sids, initial_workspace):
@@ -876,6 +913,45 @@ class SimplePipelineEngine(PipelineEngine):
                 )
 
 
+def _empty_narrow_dataframe(dates, data):
+    """Build an empty narrow DataFrame preserving ``dates`` metadata and dtypes."""
+    empty_dates = dates[:0]
+    empty_assets = array([], dtype=object)
+    return pd.DataFrame(
+        data={name: array([], dtype=arr.dtype) for name, arr in data.items()},
+        index=pd.MultiIndex.from_arrays([empty_dates, empty_assets]),
+    )
+
+
+_ndarray_flags = np.ndarray.flags
+
+
+def _is_c_contiguous(arr):
+    """Check C-contiguity safely even for ndarray subclasses that shadow .flags."""
+    return bool(_ndarray_flags.__get__(arr).c_contiguous)
+
+
+def _extract_masked_column(arr, mask, flat_idx=None, all_true=False):
+    """Extract 1D masked values from a 2D pipeline output column."""
+    if _is_c_contiguous(arr):
+        flat = arr.ravel()
+        if flat.ndim == 1:
+            if all_true:
+                return flat.copy()
+            return flat[flat_idx]
+    return arr[mask]
+
+
+def _multiindex_from_codes(dates, assets, date_labels, asset_labels):
+    return pd.MultiIndex(
+        levels=[dates, assets],
+        codes=[date_labels, asset_labels],
+        # TODO: We should probably add names for these.
+        names=[None, None],
+        verify_integrity=False,
+    )
+
+
 def _pipeline_output_index(dates, assets, mask):
     """
     Create a MultiIndex for a pipeline output.
@@ -896,12 +972,19 @@ def _pipeline_output_index(dates, assets, mask):
         MultiIndex  containing (date,  asset) pairs  corresponding to  ``True``
         values in ``mask``.
     """
-    date_labels = repeat_last_axis(arange(len(dates)), len(assets))[mask]
-    asset_labels = repeat_first_axis(arange(len(assets)), len(dates))[mask]
-    return pd.MultiIndex(
-        [dates, assets],
-        [date_labels, asset_labels],
-        # TODO: We should probably add names for these.
-        names=[None, None],
-        verify_integrity=False,
-    )
+    ndates = len(dates)
+    nassets = len(assets)
+    if _is_c_contiguous(mask):
+        if mask.dtype == np.bool_ and mask.size > 0 and mask.all():
+            date_labels = np.repeat(np.arange(ndates, dtype=np.intp), nassets)
+            asset_labels = np.tile(np.arange(nassets, dtype=np.intp), ndates)
+        else:
+            flat_idx = np.flatnonzero(mask)
+            if flat_idx.size == 0:
+                empty_codes = np.empty(0, dtype=np.intp)
+                return _multiindex_from_codes(dates, assets, empty_codes, empty_codes)
+            date_labels, asset_labels = np.divmod(flat_idx, nassets)
+    else:
+        date_labels, asset_labels = np.nonzero(mask)
+
+    return _multiindex_from_codes(dates, assets, date_labels, asset_labels)
