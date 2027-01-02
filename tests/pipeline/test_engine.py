@@ -1414,6 +1414,233 @@ class ParameterizedFactorTestCase(
         assert_frame_equal(results["dv5_nan"].unstack(), expected_5_nan)
 
 
+class _PassthroughTerm:
+    def postprocess(self, data):
+        return data
+
+
+class _RecordPostprocessTerm:
+    def postprocess(self, data):
+        if isinstance(data[0], np.record):
+            return [tuple(r) for r in data]
+        return data
+
+
+class _StubFinder:
+    def __init__(self, assets):
+        self._assets = list(assets)
+
+    def retrieve_all(self, assets):
+        return [self._assets[int(s)] for s in assets]
+
+
+class TestPipelineNarrowOutput:
+    @staticmethod
+    def _reference_output_index(dates, assets, mask):
+        flat = np.flatnonzero(np.asarray(mask, order="C"))
+        nassets = len(assets)
+        date_labels = flat // nassets if nassets else np.empty(0, dtype=np.intp)
+        asset_labels = flat % nassets if nassets else np.empty(0, dtype=np.intp)
+        return pd.MultiIndex(
+            [dates, assets],
+            [date_labels, asset_labels],
+            names=[None, None],
+            verify_integrity=False,
+        )
+
+    @staticmethod
+    def _reference_to_narrow(finder, terms, data, mask, dates, assets):
+        if not mask.any():
+            return pd.DataFrame(
+                data={
+                    name: np.array([], dtype=arr.dtype) for name, arr in data.items()
+                },
+                index=pd.MultiIndex.from_arrays(
+                    [dates[:0], np.array([], dtype=object)]
+                ),
+            )
+        final_columns = {
+            name: terms[name].postprocess(data[name][mask]) for name in data
+        }
+        resolved_assets = np.array(finder.retrieve_all(assets))
+        index = TestPipelineNarrowOutput._reference_output_index(
+            dates, resolved_assets, mask
+        )
+        return pd.DataFrame(
+            data=final_columns, index=index, columns=final_columns.keys()
+        )
+
+    def test_pipeline_output_index_layouts_and_dtypes(self):
+        from zipline.pipeline.engine import _pipeline_output_index
+
+        dates = pd.date_range("2020-01-02", periods=4, freq="B")
+        assets = pd.Index([10, 20, 30, 40], dtype=np.int64)
+        rng = np.random.default_rng(101)
+
+        base_mask = rng.random((4, 4)) < 0.5
+        masks = [
+            ("all_false_c", np.zeros((4, 4), dtype=bool)),
+            ("all_true_c", np.ones((4, 4), dtype=bool)),
+            ("empty_0x0", np.zeros((0, 0), dtype=bool)),
+            ("empty_0x4", np.zeros((0, 4), dtype=bool)),
+            ("sparse_c", base_mask),
+            ("fortran_sparse", np.asfortranarray(base_mask)),
+            ("fortran_all_true", np.asfortranarray(np.ones((4, 4), dtype=bool))),
+            ("fortran_all_false", np.asfortranarray(np.zeros((4, 4), dtype=bool))),
+            ("strided_sparse", (rng.random((8, 8)) < 0.5)[::2, ::2]),
+            (
+                "int_nonzero_c",
+                np.array([[0, 2, 0, 1], [3, 0, 0, 4], [0, 0, 5, 0], [6, 0, 7, 0]]),
+            ),
+        ]
+
+        for _, mask in masks:
+            d_slice = dates[: mask.shape[0]]
+            a_slice = assets[: mask.shape[1]]
+            got = _pipeline_output_index(d_slice, a_slice, mask)
+            expected = self._reference_output_index(d_slice, a_slice, mask)
+            pd.testing.assert_index_equal(got, expected)
+
+    def test_to_narrow_c_fortran_strided_and_special_dtypes(self):
+        dates = pd.date_range("2020-01-02", periods=4, freq="B", tz="UTC")
+        assets = np.array([0, 1, 2, 3], dtype=np.int64)
+        finder = _StubFinder([f"ASSET_{i}" for i in range(4)])
+        engine = SimplePipelineEngine(lambda col: None, finder)
+
+        rng = np.random.default_rng(2027)
+        f64_c = rng.standard_normal((4, 4))
+        f64_f = np.asfortranarray(rng.standard_normal((4, 4)))
+        f64_ro = rng.standard_normal((4, 4))
+        f64_ro.flags.writeable = False
+        labels = LabelArray(
+            np.array(
+                [
+                    ["a", "b", "c", "d"],
+                    ["e", "f", "g", "h"],
+                    ["i", "j", "k", "l"],
+                    ["m", "n", "o", "p"],
+                ],
+                dtype=object,
+            ),
+            missing_value=None,
+        )
+        rec = np.array(
+            [
+                [(1, 1.5), (2, 2.5), (3, 3.5), (4, 4.5)],
+                [(5, 5.5), (6, 6.5), (7, 7.5), (8, 8.5)],
+                [(9, 9.5), (10, 10.5), (11, 11.5), (12, 12.5)],
+                [(13, 13.5), (14, 14.5), (15, 15.5), (16, 16.5)],
+            ],
+            dtype=[("x", "i4"), ("y", "f8")],
+        )
+
+        data = {
+            "c_f64": f64_c,
+            "f_f64": f64_f,
+            "ro_f64": f64_ro,
+            "labels": labels,
+            "rec": rec,
+        }
+        terms = {
+            "c_f64": _PassthroughTerm(),
+            "f_f64": _PassthroughTerm(),
+            "ro_f64": _PassthroughTerm(),
+            "labels": _PassthroughTerm(),
+            "rec": _RecordPostprocessTerm(),
+        }
+
+        sparse = rng.random((4, 4)) < 0.5
+        masks = [
+            np.ones((4, 4), dtype=bool),
+            np.zeros((4, 4), dtype=bool),
+            np.zeros((0, 4), dtype=bool),
+            np.zeros((4, 0), dtype=bool),
+            sparse,
+            np.asfortranarray(sparse),
+            np.asfortranarray(np.ones((4, 4), dtype=bool)),
+            np.asfortranarray(np.zeros((4, 4), dtype=bool)),
+            (rng.random((8, 8)) < 0.5)[::2, ::2],
+        ]
+
+        for mask in masks:
+            d_slice = dates[: mask.shape[0]]
+            a_slice = assets[: mask.shape[1]]
+            got = engine._to_narrow(terms, data, mask, d_slice, a_slice)
+            expected = self._reference_to_narrow(
+                finder, terms, data, mask, d_slice, a_slice
+            )
+            assert_frame_equal(got, expected)
+
+        # Ensure all-True copy does not alias the input data buffer.
+        all_true_df = engine._to_narrow(
+            {"c_f64": _PassthroughTerm()},
+            {"c_f64": f64_c},
+            np.ones((4, 4), dtype=bool),
+            dates,
+            assets,
+        )
+        all_true_df["c_f64"].iloc[0] = -999.0
+        assert f64_c[0, 0] != -999.0
+
+        # Empty columns dict (screen-only pipeline)
+        empty_cols_df = engine._to_narrow({}, {}, sparse, dates, assets)
+        expected_empty = self._reference_to_narrow(
+            finder, {}, {}, sparse, dates, assets
+        )
+        assert_frame_equal(empty_cols_df, expected_empty)
+
+        # 1x1 single-element masks (True and False) and Fortran LabelArray
+        for single_val in (True, False):
+            got_1x1 = engine._to_narrow(
+                {"c_f64": _PassthroughTerm(), "labels": _PassthroughTerm()},
+                {"c_f64": f64_c[:1, :1], "labels": labels[:1, :1]},
+                np.array([[single_val]], dtype=bool),
+                dates[:1],
+                assets[:1],
+            )
+            exp_1x1 = self._reference_to_narrow(
+                finder,
+                {"c_f64": _PassthroughTerm(), "labels": _PassthroughTerm()},
+                {"c_f64": f64_c[:1, :1], "labels": labels[:1, :1]},
+                np.array([[single_val]], dtype=bool),
+                dates[:1],
+                assets[:1],
+            )
+            assert_frame_equal(got_1x1, exp_1x1)
+
+        f_labels = LabelArray(
+            np.asfortranarray(
+                np.array(
+                    [
+                        ["a", "b", "c", "d"],
+                        ["e", "f", "g", "h"],
+                        ["i", "j", "k", "l"],
+                        ["m", "n", "o", "p"],
+                    ],
+                    dtype=object,
+                )
+            ),
+            missing_value=None,
+        )
+        for m in (sparse, np.ones((4, 4), dtype=bool)):
+            got_fl = engine._to_narrow(
+                {"labels": _PassthroughTerm()},
+                {"labels": f_labels},
+                m,
+                dates,
+                assets,
+            )
+            exp_fl = self._reference_to_narrow(
+                finder,
+                {"labels": _PassthroughTerm()},
+                {"labels": f_labels},
+                m,
+                dates,
+                assets,
+            )
+            assert_frame_equal(got_fl, exp_fl)
+
+
 class StringColumnTestCase(zf.WithSeededRandomPipelineEngine, zf.ZiplineTestCase):
     ASSET_FINDER_COUNTRY_CODE = "US"
     SEEDED_RANDOM_PIPELINE_DEFAULT_DOMAIN = US_EQUITIES
