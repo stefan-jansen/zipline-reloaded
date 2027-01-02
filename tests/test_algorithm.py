@@ -3728,6 +3728,37 @@ class TestAccountControls(zf.WithMakeAlgo, zf.ZiplineTestCase):
         self.check_algo_succeeds(algo)
 
 
+class TestMaxOrderCountAcrossUTCMidnight(zf.WithMakeAlgo, zf.ZiplineTestCase):
+    # An XNZE session runs from 21:00 UTC on the previous day to 03:45 UTC.
+    START_DATE = pd.Timestamp("2018-01-03")
+    END_DATE = pd.Timestamp("2018-01-04")
+
+    SIM_PARAMS_DATA_FREQUENCY = "minute"
+    TRADING_CALENDAR_STRS = ("XNZE",)
+    TRADING_CALENDAR_PRIMARY_CAL = "XNZE"
+    ASSET_FINDER_EQUITY_SIDS = (1,)
+    ASSET_FINDER_COUNTRY_CODE = "NZ"
+    BENCHMARK_SID = None
+
+    def test_max_order_count_resets_each_session(self):
+        allowed = []
+
+        def initialize(algo):
+            algo.set_max_order_count(1)
+
+        def handle_data(algo, data):
+            try:
+                algo.order(algo.sid(1), 1)
+            except TradingControlViolation:
+                pass
+            else:
+                allowed.append(data.current_session)
+
+        self.make_algo(initialize=initialize, handle_data=handle_data).run()
+
+        assert allowed == list(self.sim_params.sessions)
+
+
 class TestScheduleFunctionAfterLateOpen(zf.WithMakeAlgo, zf.ZiplineTestCase):
     # XKRX opens at 10:00 on the first session of the year and at 9:00 on the
     # next one, so less than 24 hours separate the two opens.
