@@ -45,10 +45,12 @@ def masked_rankdata_2d(np.ndarray data,
     if method == 'ordinal':
         result = rankdata_2d_ordinal(data)
     else:
-        # FUTURE OPTIMIZATION:
-        # Write a less general "apply to rows" method that doesn't do all
-        # the extra work that apply_along_axis does.
-        result = np.apply_along_axis(rankdata, 1, data, method=method)
+        # SciPy >= 1.10 defaults to nan_policy='propagate', which turns the
+        # entire row into NaN whenever any entry is masked or missing.
+        try:
+            result = rankdata(data, method=method, axis=1, nan_policy='omit')
+        except TypeError:
+            result = np.apply_along_axis(rankdata, 1, data, method=method)
 
         # On SciPy >= 0.17, rankdata returns integers for any method except
         # average.
@@ -117,7 +119,7 @@ cpdef grouped_masked_is_maximal(np.ndarray[np.int64_t, ndim=2] data,
     # cast to object to get the proper shape attribute.
     if not ((<object> data).shape
             == (<object> groupby).shape
-            == (<object> data).shape):
+            == (<object> mask).shape):
         raise AssertionError(
             "Misaligned shapes in grouped_masked_is_maximal:"
             "data={}, groupby={}, mask={}".format(
