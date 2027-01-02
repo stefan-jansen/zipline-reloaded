@@ -219,7 +219,7 @@ class RollingLinearRegression(CustomFactor):
             x_col = x[:, 0]
             xmean = np.mean(x_col)
             x_res = x_col - xmean
-            ssxm = np.dot(x_res, x_res) / n
+            ssxm = _col_dot(x_res[:, np.newaxis], x_res[:, np.newaxis])[0] / n
             ssym = _col_dot(y_res, y_res) / n
             ssxym = _col_dot(x_res, y_res) / n
         else:
@@ -239,6 +239,8 @@ class RollingLinearRegression(CustomFactor):
                 np.sqrt(prod),
             )
             r_raw = np.clip(ssxym / denom, -1.0, 1.0)
+            r_raw = np.where(np.all(y == x, axis=0), 1.0, r_raw)
+            r_raw = np.where(np.all(y == -x, axis=0), -1.0, r_raw)
             r_value = np.where(
                 degenerate,
                 np.where(ssxym == 0.0, np.nan, 0.0),
@@ -252,37 +254,43 @@ class RollingLinearRegression(CustomFactor):
                 df / ((1.0 - r_value + tiny) * (1.0 + r_value + tiny))
             )
             if df == 0 and _SCIPY_PRE_118:
-                # SciPy < 1.18 short-circuited n == 2 (prob=1.0 if y[0]==y[1],
-                # else 0.0); SciPy >= 1.18 evaluates 2 * student_t.sf(0, 0)=NaN.
-                p_value = np.where(degenerate, np.nan, 0.0)
+                # SciPy < 1.18 short-circuited n == 2 (prob=1.0 if y[0]==y[1]
+                # else 0.0, slope_stderr=0.0); SciPy >= 1.18 evaluates
+                # 2 * student_t.sf(0, 0)=NaN and divides stderr by df=0.
+                p_value = np.where(
+                    degenerate_x,
+                    np.nan,
+                    np.where(y[0] == y[1], 1.0, 0.0),
+                )
+                stderr = np.where(degenerate_x, np.nan, 0.0)
             else:
                 p_value = 2.0 * student_t.sf(np.abs(t_stat), df)
-
-        with np.errstate(divide="ignore", invalid="ignore"):
-            if df == 0:
-                # For n == 2, match scipy.stats.linregress zero-df behavior
-                # directly from r_value so inf/nan outputs stay bit-consistent.
-                stderr = np.where(
-                    degenerate,
-                    np.nan,
-                    np.sqrt(
-                        np.maximum(0.0, (1.0 - r_value * r_value) * ssym) / ssxm / df
-                    ),
-                )
-            else:
-                # For n > 2, compute slope standard error directly from residual
-                # variance to avoid catastrophic cancellation in (1 - r_value**2)
-                # when |r| is close to 1.
-                if x_res.ndim == 1:
-                    resid = y_res - x_res[:, np.newaxis] * beta
+                if df == 0:
+                    # For n == 2, match scipy.stats.linregress zero-df behavior
+                    # directly from r_value so inf/nan outputs stay bit-consistent.
+                    stderr = np.where(
+                        degenerate,
+                        np.nan,
+                        np.sqrt(
+                            np.maximum(0.0, (1.0 - r_value * r_value) * ssym)
+                            / ssxm
+                            / df
+                        ),
+                    )
                 else:
-                    resid = y_res - x_res * beta
-                ss_res = _col_dot(resid, resid) / n
-                stderr = np.where(
-                    degenerate,
-                    np.nan,
-                    np.sqrt(ss_res / ssxm / df),
-                )
+                    # For n > 2, compute slope standard error directly from
+                    # residual variance to avoid catastrophic cancellation in
+                    # (1 - r_value**2) when |r| is close to 1.
+                    if x_res.ndim == 1:
+                        resid = y_res - x_res[:, np.newaxis] * beta
+                    else:
+                        resid = y_res - x_res * beta
+                    ss_res = _col_dot(resid, resid) / n
+                    stderr = np.where(
+                        degenerate,
+                        np.nan,
+                        np.sqrt(ss_res / ssxm / df),
+                    )
 
         out.alpha[:] = alpha
         out.beta[:] = beta

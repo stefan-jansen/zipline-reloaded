@@ -1290,19 +1290,29 @@ class TestVectorizedRegressionAndSpearman:
         np.testing.assert_allclose(out.alpha[0], 1.0)
         np.testing.assert_allclose(out.beta[0], 2.0)
         np.testing.assert_allclose(out.r_value[0], 1.0)
-        ref_p0 = linregress(x[:, 0], y[:, 0]).pvalue
-        if np.isnan(ref_p0):
+        ref0 = linregress(x[:, 0], y[:, 0])
+        if np.isnan(ref0.pvalue):
             assert np.isnan(out.p_value[0])
         else:
-            np.testing.assert_allclose(out.p_value[0], ref_p0)
-        assert np.isnan(out.stderr[0])
+            np.testing.assert_allclose(out.p_value[0], ref0.pvalue)
+        if np.isnan(ref0.stderr):
+            assert np.isnan(out.stderr[0])
+        else:
+            assert out.stderr[0] == 0.0
 
         # Constant y with non-constant x.
         np.testing.assert_allclose(out.alpha[1], 4.0)
         np.testing.assert_allclose(out.beta[1], 0.0)
         assert np.isnan(out.r_value[1])
-        assert np.isnan(out.p_value[1])
-        assert np.isnan(out.stderr[1])
+        ref1 = linregress(x[:, 1], y[:, 1])
+        if np.isnan(ref1.pvalue):
+            assert np.isnan(out.p_value[1])
+        else:
+            np.testing.assert_allclose(out.p_value[1], ref1.pvalue)
+        if np.isnan(ref1.stderr):
+            assert np.isnan(out.stderr[1])
+        else:
+            assert out.stderr[1] == 0.0
 
         # Constant x -> all NaN (in 2D mode, col 2 has constant x = 2.0).
         if two_d:
