@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from pandas import NaT
 
@@ -53,7 +54,7 @@ class InMemoryDailyBarReader(CurrencyAwareSessionBarReader):
 
     @property
     def last_available_dt(self):
-        return self._calendar[-1]
+        return self._sessions[-1]
 
     @property
     def trading_calendar(self):
@@ -82,6 +83,14 @@ class InMemoryDailyBarReader(CurrencyAwareSessionBarReader):
 
         return out
 
+    def _align_dt(self, dt):
+        dt = pd.Timestamp(dt)
+        if self._sessions.tz is None:
+            return dt.tz_convert("UTC").tz_localize(None) if dt.tz is not None else dt
+        if dt.tz is None:
+            return dt.tz_localize(self._sessions.tz)
+        return dt.tz_convert(self._sessions.tz)
+
     def get_value(self, sid, dt, field):
         """
         Parameters
@@ -102,7 +111,13 @@ class InMemoryDailyBarReader(CurrencyAwareSessionBarReader):
             Returns -1 if the day is within the date range, but the price is
             0.
         """
-        return self.frames[field].loc[dt, sid]
+        sid = int(sid)
+        aligned_dt = self._align_dt(dt)
+        if aligned_dt not in self._sessions:
+            raise NoDataOnDate(dt)
+        if sid not in self._sids:
+            raise NoDataForSid(sid)
+        return self._frames[field].loc[aligned_dt, sid]
 
     def get_last_traded_dt(self, asset, dt):
         """
@@ -118,10 +133,20 @@ class InMemoryDailyBarReader(CurrencyAwareSessionBarReader):
         pd.Timestamp : The last know dt for the asset and dt;
                        NaT if no trade is found before the given dt.
         """
-        try:
-            return self.frames["close"].loc[:, asset.sid].last_valid_index()
-        except IndexError:
+        col_ix = self._sids.get_indexer([int(asset)])[0]
+        if col_ix == -1:
             return NaT
+
+        aligned_dt = self._align_dt(dt)
+        end_ix = self._sessions.searchsorted(aligned_dt, side="right")
+        if end_ix == 0:
+            return NaT
+
+        volumes = self._values["volume"][:end_ix, col_ix]
+        traded_ixs = np.flatnonzero(~pd.isnull(volumes) & (volumes > 0))
+        if len(traded_ixs) == 0:
+            return NaT
+        return self._sessions[traded_ixs[-1]]
 
     @property
     def first_trading_day(self):
