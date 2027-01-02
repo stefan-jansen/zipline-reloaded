@@ -195,7 +195,8 @@ class IchimokuKinkoHyo(CustomFactor):
     kijun_sen_length : int >= 0, <= window_length
         The length of the window for the kijou-sen.
     chikou_span_length : int >= 0, <= window_length
-        The lag for the chikou span.
+        The position counted from the newest close, with 0 or 1 selecting
+        the newest bar and 2 selecting the preceding bar.
     """  # noqa
 
     params = {
@@ -215,6 +216,8 @@ class IchimokuKinkoHyo(CustomFactor):
 
     def _validate(self):
         super(IchimokuKinkoHyo, self)._validate()
+        if self.params["chikou_span_length"] < 0:
+            raise ValueError("chikou_span_length must be >= 0")
         for k, v in self.params.items():
             if v > self.window_length:
                 raise ValueError(
@@ -247,7 +250,7 @@ class IchimokuKinkoHyo(CustomFactor):
         ) / 2
         out.senkou_span_a = (tenkan_sen + kijun_sen) / 2
         out.senkou_span_b = (high.max(axis=0) + low.min(axis=0)) / 2
-        out.chikou_span = close[chikou_span_length]
+        out.chikou_span = close[-max(chikou_span_length, 1)]
 
 
 class RateOfChangePercentage(CustomFactor):
