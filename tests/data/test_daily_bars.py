@@ -1097,7 +1097,7 @@ class _HDF5DailyBarTestCase(
 
         valid_sid = max(self.assets)
         valid_currency = reader.currency_codes(np.array([valid_sid]))[0]
-        invalid_sids = [-1, -2]
+        invalid_sids = [-2, -1, valid_sid + 1]
 
         # XXX: We currently require at least one valid sid here, because the
         # MultiCountryDailyBarReader needs one valid sid to be able to dispatch
@@ -1107,7 +1107,7 @@ class _HDF5DailyBarTestCase(
         # queries.
         mixed = np.array(invalid_sids + [valid_sid])
         result = self.daily_bar_reader.currency_codes(mixed)
-        expected = np.array([None] * 2 + [valid_currency])
+        expected = np.array([None] * len(invalid_sids) + [valid_currency])
         assert_equal(result, expected)
 
 
