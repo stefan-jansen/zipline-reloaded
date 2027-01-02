@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from cython cimport boundscheck, wraparound
-from numpy import finfo, float64, nan, isnan
+from cython cimport bint, boundscheck, wraparound
+from libc.math cimport isnan
+from numpy import nan
 from numpy cimport intp_t, float64_t, uint32_t
 
 
@@ -43,34 +44,41 @@ cpdef void _minute_to_session_high(intp_t[:] close_locs,
                                    float64_t[:] data,
                                    float64_t[:] out):
     cdef intp_t i, close_loc, loc = 0
-    cdef float64_t val
+    cdef float64_t val, best
+    cdef bint has_val
     for i, close_loc in enumerate(close_locs):
-        val = -1
+        has_val = False
+        best = nan
         while loc <= close_loc:
-            val = max(val, data[loc])
+            val = data[loc]
+            if not isnan(val):
+                if not has_val or val > best:
+                    best = val
+                    has_val = True
             loc += 1
-        if val == -1:
-            val = nan
-        out[i] = val
+        out[i] = best if has_val else nan
         loc = close_loc + 1
 
 
 @boundscheck(False)
 @wraparound(False)
 cpdef void _minute_to_session_low(intp_t[:] close_locs,
-                                   float64_t[:] data,
-                                   float64_t[:] out):
+                                  float64_t[:] data,
+                                  float64_t[:] out):
     cdef intp_t i, close_loc, loc = 0
-    cdef float64_t val
-    cdef float64_t max_float = finfo(float64).max
+    cdef float64_t val, best
+    cdef bint has_val
     for i, close_loc in enumerate(close_locs):
-        val = max_float
+        has_val = False
+        best = nan
         while loc <= close_loc:
-            val = min(val, data[loc])
+            val = data[loc]
+            if not isnan(val):
+                if not has_val or val < best:
+                    best = val
+                    has_val = True
             loc += 1
-        if val == max_float:
-            val = nan
-        out[i] = val
+        out[i] = best if has_val else nan
         loc = close_loc + 1
 
 
