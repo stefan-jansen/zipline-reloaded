@@ -104,10 +104,12 @@ class MaxOrderCount(TradingControl):
 
     def validate(self, asset, amount, portfolio, algo_datetime, algo_current_data):
         """Fail if we've already placed self.max_count orders today."""
-        algo_date = algo_datetime.date()
+        # Count per trading session, not per UTC date: some sessions, such as
+        # those of XNZE, span UTC midnight.
+        algo_date = algo_current_data.current_session
 
-        # Reset order count if it's a new day.
-        if self.current_date and self.current_date != algo_date:
+        # Reset order count if it's a new session.
+        if self.current_date is not None and self.current_date != algo_date:
             self.orders_placed = 0
         self.current_date = algo_date
 
