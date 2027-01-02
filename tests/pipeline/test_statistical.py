@@ -25,6 +25,8 @@ from zipline.pipeline.factors import (
     SimpleBeta,
 )
 from zipline.pipeline.factors.statistical import (
+    RollingLinearRegression,
+    RollingSpearman,
     vectorized_beta,
     vectorized_pearson_r,
 )
@@ -1190,3 +1192,145 @@ class TestVectorizedCorrelation:
         # array with the column tiled 3 times.
         do_check(_independent)
         do_check(np.tile(_independent, 3))
+
+
+class TestVectorizedRegressionAndSpearman:
+    @staticmethod
+    def _run_linregress(dependent, independent):
+        class _Out:
+            def __init__(self, n):
+                self.alpha = np.empty(n, dtype=np.float64)
+                self.beta = np.empty(n, dtype=np.float64)
+                self.r_value = np.empty(n, dtype=np.float64)
+                self.p_value = np.empty(n, dtype=np.float64)
+                self.stderr = np.empty(n, dtype=np.float64)
+
+            def __len__(self):
+                return len(self.alpha)
+
+        out = _Out(dependent.shape[1])
+        RollingLinearRegression.compute(None, None, None, out, dependent, independent)
+        return out
+
+    @pytest.mark.parametrize("two_d", [False, True])
+    def test_rolling_linear_regression_edge_cases(self, two_d):
+        rng = np.random.default_rng(123)
+        n, m = 10, 9
+        x = np.tile(rng.standard_normal(n)[:, None], (1, m))
+        y = rng.standard_normal((n, m))
+
+        # Exact positive and negative linear relationships.
+        y[:, 1] = 2.5 * x[:, 1] - 1.25
+        y[:, 2] = -3.0 * x[:, 2] + 4.0
+        # Constant predictor (degenerate x).
+        x[:, 3] = 7.0
+        # Constant response (degenerate y).
+        y[:, 4] = 4.5
+        # Both constant.
+        x[:, 5] = 2.0
+        y[:, 5] = 5.0
+        # Missing value in x and in y.
+        x[2, 6] = np.nan
+        y[2, 7] = np.nan
+        # Large constant offset testing centering stability.
+        x[:, 8] = 1e12 + np.arange(n, dtype=np.float64)
+        y[:, 8] = 1.5 * x[:, 8] + rng.standard_normal(n)
+
+        out = self._run_linregress(y, x if two_d else x[:, :1])
+        for j in range(m):
+            xj = x[:, j] if two_d else x[:, 0]
+            ref = linregress(xj, y[:, j])
+            for field, expected in (
+                ("alpha", ref.intercept),
+                ("beta", ref.slope),
+                ("r_value", ref.rvalue),
+                ("p_value", ref.pvalue),
+                ("stderr", ref.stderr),
+            ):
+                got = getattr(out, field)[j]
+                if np.isnan(expected):
+                    assert np.isnan(got), f"two_d={two_d} col={j} {field}: {got}"
+                else:
+                    np.testing.assert_allclose(got, expected, rtol=1e-11, atol=1e-12)
+
+    @pytest.mark.parametrize("two_d", [False, True])
+    def test_rolling_linear_regression_window_length_two(self, two_d):
+        x = np.array([[1.0, 1.0, 2.0], [3.0, 3.0, 2.0]])
+        y = np.array([[3.0, 4.0, 7.0], [7.0, 4.0, 9.0]])
+        out = self._run_linregress(y, x if two_d else x[:, :1])
+
+        # Exact line through two points: y = 2x + 1.
+        np.testing.assert_allclose(out.alpha[0], 1.0)
+        np.testing.assert_allclose(out.beta[0], 2.0)
+        np.testing.assert_allclose(out.r_value[0], 1.0)
+        assert np.isnan(out.p_value[0])
+        assert np.isnan(out.stderr[0])
+
+        # Constant y with non-constant x.
+        np.testing.assert_allclose(out.alpha[1], 4.0)
+        np.testing.assert_allclose(out.beta[1], 0.0)
+        assert np.isnan(out.r_value[1])
+        assert np.isnan(out.p_value[1])
+        assert np.isnan(out.stderr[1])
+
+        # Constant x -> all NaN (in 2D mode, col 2 has constant x = 2.0).
+        if two_d:
+            assert np.isnan(out.alpha[2])
+            assert np.isnan(out.beta[2])
+            assert np.isnan(out.r_value[2])
+            assert np.isnan(out.p_value[2])
+            assert np.isnan(out.stderr[2])
+
+    def test_rolling_linear_regression_int64_inputs(self):
+        x = np.arange(1, 11, dtype=np.int64)[:, None]
+        y = np.column_stack(
+            [
+                np.arange(2, 21, 2, dtype=np.int64),
+                np.arange(1, 11, dtype=np.int64) ** 2,
+            ]
+        )
+        out = self._run_linregress(y, x)
+        for j in range(2):
+            ref = linregress(x[:, 0], y[:, j])
+            np.testing.assert_allclose(out.alpha[j], ref.intercept, rtol=1e-12)
+            np.testing.assert_allclose(out.beta[j], ref.slope, rtol=1e-12)
+            np.testing.assert_allclose(out.r_value[j], ref.rvalue, rtol=1e-12)
+            np.testing.assert_allclose(out.p_value[j], ref.pvalue, rtol=1e-12)
+            np.testing.assert_allclose(out.stderr[j], ref.stderr, rtol=1e-12)
+
+    @pytest.mark.parametrize("two_d", [False, True])
+    def test_rolling_spearman_edge_cases(self, two_d):
+        rng = np.random.default_rng(321)
+        n, m = 12, 7
+        x = np.tile(rng.standard_normal(n)[:, None], (1, m))
+        y = rng.standard_normal((n, m))
+
+        # Monotone positive, monotone negative, ties, constant, NaN in x, NaN in y.
+        y[:, 1] = np.arange(n, dtype=np.float64)
+        y[:, 2] = -np.arange(n, dtype=np.float64)
+        y[:, 3] = np.array([1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 6.0, 6.0])
+        y[:, 4] = 3.0
+        x[0, 5] = np.nan
+        y[0, 6] = np.nan
+
+        out = np.empty(m, dtype=np.float64)
+        RollingSpearman.compute(None, None, None, out, y, x if two_d else x[:, :1])
+        for j in range(m):
+            tj = x[:, j] if two_d else x[:, 0]
+            expected = spearmanr(y[:, j], tj)[0]
+            if np.isnan(expected):
+                assert np.isnan(out[j])
+            else:
+                np.testing.assert_allclose(out[j], expected, rtol=1e-12, atol=1e-12)
+
+        # Single-observation window always yields NaN.
+        out1 = np.empty(3, dtype=np.float64)
+        RollingSpearman.compute(
+            None,
+            None,
+            None,
+            out1,
+            np.array([[1.0, 2.0, 3.0]]),
+            np.array([[4.0]]),
+        )
+        assert np.isnan(out1).all()

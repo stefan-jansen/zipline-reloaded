@@ -1,10 +1,7 @@
 from numexpr import evaluate
 import numpy as np
-from numpy import broadcast_arrays
-from scipy.stats import (
-    linregress,
-    spearmanr,
-)
+from scipy.stats import rankdata
+from scipy.stats import t as student_t
 
 from zipline.assets import Asset
 from zipline.errors import IncompatibleTerms
@@ -130,13 +127,19 @@ class RollingSpearman(_RollingCorrelation):
     window_safe = True
 
     def compute(self, today, assets, out, base_data, target_data):
-        # If `target_data` is a Slice or single column of data, broadcast it
-        # out to the same shape as `base_data`, then compute column-wise. This
-        # is efficient because each column of the broadcasted array only refers
-        # to a single memory location.
-        target_data = broadcast_arrays(target_data, base_data)[0]
-        for i in range(len(out)):
-            out[i] = spearmanr(base_data[:, i], target_data[:, i])[0]
+        base_ranks = rankdata(base_data, axis=0, nan_policy="propagate")
+        if target_data.shape[1] == 1:
+            target_ranks = rankdata(target_data[:, 0], nan_policy="propagate")[
+                :, np.newaxis
+            ]
+        else:
+            target_ranks = rankdata(target_data, axis=0, nan_policy="propagate")
+        vectorized_pearson_r(
+            base_ranks,
+            target_ranks,
+            allowed_missing=0,
+            out=out,
+        )
 
 
 class RollingLinearRegression(CustomFactor):
@@ -188,29 +191,102 @@ class RollingLinearRegression(CustomFactor):
         )
 
     def compute(self, today, assets, out, dependent, independent):
-        alpha = out.alpha
-        beta = out.beta
-        r_value = out.r_value
-        p_value = out.p_value
-        stderr = out.stderr
+        # Match scipy.stats.linregress two-sided Wald t-test p-value floor.
+        tiny = 1.0e-20
 
-        def regress(y, x):
-            regr_results = linregress(x, y)
-            # `linregress` returns its results in the following order:
-            # slope, intercept, r-value, p-value, stderr
-            alpha[i] = regr_results[1]
-            beta[i] = regr_results[0]
-            r_value[i] = regr_results[2]
-            p_value[i] = regr_results[3]
-            stderr[i] = regr_results[4]
+        y = np.asarray(dependent, dtype=np.float64)
+        x = np.asarray(independent, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[:, np.newaxis]
 
-        # If `independent` is a Slice or single column of data, broadcast it
-        # out to the same shape as `dependent`, then compute column-wise. This
-        # is efficient because each column of the broadcasted array only refers
-        # to a single memory location.
-        independent = broadcast_arrays(independent, dependent)[0]
-        for i in range(len(out)):
-            regress(y=dependent[:, i], x=independent[:, i])
+        n, m = y.shape
+        ymean = np.mean(y, axis=0)
+        y_res = y - ymean
+
+        if x.shape[1] == 1:
+            # Single-column target (e.g. RollingLinearRegressionOfReturns):
+            # compute predictor mean/variance once and reuse across all assets.
+            x_col = x[:, 0]
+            xmean = np.mean(x_col)
+            x_res = x_col - xmean
+            if hasattr(np, "vecdot"):
+                ssxm = np.vecdot(x_res, x_res) / n
+                ssym = np.vecdot(y_res.T, y_res.T) / n
+                ssxym = np.vecdot(x_res, y_res.T) / n
+            else:
+                ssxm = np.einsum("i,i->", x_res, x_res) / n
+                ssym = np.einsum("ij,ij->j", y_res, y_res) / n
+                ssxym = np.einsum("i,ij->j", x_res, y_res) / n
+        else:
+            xmean = np.mean(x, axis=0)
+            x_res = x - xmean
+            if hasattr(np, "vecdot"):
+                ssxm = np.vecdot(x_res.T, x_res.T) / n
+                ssym = np.vecdot(y_res.T, y_res.T) / n
+                ssxym = np.vecdot(x_res.T, y_res.T) / n
+            else:
+                ssxm = np.einsum("ij,ij->j", x_res, x_res) / n
+                ssym = np.einsum("ij,ij->j", y_res, y_res) / n
+                ssxym = np.einsum("ij,ij->j", x_res, y_res) / n
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            degenerate_x = ssxm == 0.0
+            degenerate = degenerate_x | (ssym == 0.0)
+            prod = ssxm * ssym
+            denom = np.where(
+                (prod == 0.0) | np.isinf(prod),
+                np.sqrt(ssxm) * np.sqrt(ssym),
+                np.sqrt(prod),
+            )
+            r_raw = np.clip(ssxym / denom, -1.0, 1.0)
+            r_value = np.where(
+                degenerate,
+                np.where(ssxym == 0.0, np.nan, 0.0),
+                r_raw,
+            )
+            beta = np.where(degenerate_x, np.nan, ssxym / ssxm)
+            alpha = np.where(degenerate_x, np.nan, ymean - beta * xmean)
+
+            df = n - 2
+            t_stat = r_value * np.sqrt(
+                df / ((1.0 - r_value + tiny) * (1.0 + r_value + tiny))
+            )
+            p_value = 2.0 * student_t.sf(np.abs(t_stat), df)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if df == 0:
+                # For n == 2, match scipy.stats.linregress zero-df behavior
+                # directly from r_value so inf/nan outputs stay bit-consistent.
+                stderr = np.where(
+                    degenerate,
+                    np.nan,
+                    np.sqrt(
+                        np.maximum(0.0, (1.0 - r_value * r_value) * ssym) / ssxm / df
+                    ),
+                )
+            else:
+                # For n > 2, compute slope standard error directly from residual
+                # variance to avoid catastrophic cancellation in (1 - r_value**2)
+                # when |r| is close to 1.
+                if x_res.ndim == 1:
+                    resid = y_res - x_res[:, np.newaxis] * beta
+                else:
+                    resid = y_res - x_res * beta
+                if hasattr(np, "vecdot"):
+                    ss_res = np.vecdot(resid.T, resid.T) / n
+                else:
+                    ss_res = np.einsum("ij,ij->j", resid, resid) / n
+                stderr = np.where(
+                    degenerate,
+                    np.nan,
+                    np.sqrt(ss_res / ssxm / df),
+                )
+
+        out.alpha[:] = alpha
+        out.beta[:] = beta
+        out.r_value[:] = r_value
+        out.p_value[:] = p_value
+        out.stderr[:] = stderr
 
 
 class RollingPearsonOfReturns(RollingPearson):
