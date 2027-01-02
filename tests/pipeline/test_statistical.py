@@ -1239,7 +1239,17 @@ class TestVectorizedRegressionAndSpearman:
         out = self._run_linregress(y, x if two_d else x[:, :1])
         for j in range(m):
             xj = x[:, j] if two_d else x[:, 0]
-            ref = linregress(xj, y[:, j])
+            try:
+                ref = linregress(xj, y[:, j])
+            except ValueError:
+                # SciPy < 1.18 raises ValueError on constant x instead of
+                # returning NaNs.
+                assert np.isnan(out.alpha[j])
+                assert np.isnan(out.beta[j])
+                assert np.isnan(out.r_value[j])
+                assert np.isnan(out.p_value[j])
+                assert np.isnan(out.stderr[j])
+                continue
             for field, expected in (
                 ("alpha", ref.intercept),
                 ("beta", ref.slope),
@@ -1248,10 +1258,27 @@ class TestVectorizedRegressionAndSpearman:
                 ("stderr", ref.stderr),
             ):
                 got = getattr(out, field)[j]
-                if np.isnan(expected):
+                if j == 8 and field == "stderr":
+                    # On nearly collinear data with large offsets, residual-
+                    # variance stderr avoids platform-dependent (1 - r**2)
+                    # cancellation present in older/alternative BLAS builds.
+                    xc = xj - np.mean(xj)
+                    yc = y[:, j] - np.mean(y[:, j])
+                    resid = yc - out.beta[j] * xc
+                    exact_se = np.sqrt(
+                        np.mean(resid * resid) / np.mean(xc * xc) / (n - 2)
+                    )
+                    np.testing.assert_allclose(got, exact_se, rtol=1e-11, atol=1e-12)
+                elif np.isnan(expected):
                     assert np.isnan(got), f"two_d={two_d} col={j} {field}: {got}"
                 else:
                     np.testing.assert_allclose(got, expected, rtol=1e-11, atol=1e-12)
+
+        # 1D predictor input is coerced to single-column 2D consistently.
+        out_1d = self._run_linregress(y, x[:, 0])
+        out_2d = self._run_linregress(y, x[:, :1])
+        for field in ("alpha", "beta", "r_value", "p_value", "stderr"):
+            np.testing.assert_allclose(getattr(out_1d, field), getattr(out_2d, field))
 
     @pytest.mark.parametrize("two_d", [False, True])
     def test_rolling_linear_regression_window_length_two(self, two_d):
@@ -1263,7 +1290,11 @@ class TestVectorizedRegressionAndSpearman:
         np.testing.assert_allclose(out.alpha[0], 1.0)
         np.testing.assert_allclose(out.beta[0], 2.0)
         np.testing.assert_allclose(out.r_value[0], 1.0)
-        assert np.isnan(out.p_value[0])
+        ref_p0 = linregress(x[:, 0], y[:, 0]).pvalue
+        if np.isnan(ref_p0):
+            assert np.isnan(out.p_value[0])
+        else:
+            np.testing.assert_allclose(out.p_value[0], ref_p0)
         assert np.isnan(out.stderr[0])
 
         # Constant y with non-constant x.

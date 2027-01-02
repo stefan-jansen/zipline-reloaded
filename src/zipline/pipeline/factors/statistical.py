@@ -1,5 +1,7 @@
 from numexpr import evaluate
 import numpy as np
+from packaging.version import Version
+import scipy
 from scipy.stats import rankdata
 from scipy.stats import t as student_t
 
@@ -26,6 +28,14 @@ from .basic import Returns
 
 
 ALLOWED_DTYPES = (float64_dtype, int64_dtype)
+_SCIPY_PRE_118 = Version(scipy.__version__) < Version("1.18.0")
+_VECDOT = getattr(np, "vecdot", None)
+
+
+def _col_dot(a, b):
+    if _VECDOT is not None:
+        return _VECDOT(a.T, b.T) if a.ndim == 2 else _VECDOT(a, b.T)
+    return np.einsum("ij,ij->j" if a.ndim == 2 else "i,ij->j", a, b)
 
 
 class _RollingCorrelation(CustomFactor):
@@ -209,25 +219,15 @@ class RollingLinearRegression(CustomFactor):
             x_col = x[:, 0]
             xmean = np.mean(x_col)
             x_res = x_col - xmean
-            if hasattr(np, "vecdot"):
-                ssxm = np.vecdot(x_res, x_res) / n
-                ssym = np.vecdot(y_res.T, y_res.T) / n
-                ssxym = np.vecdot(x_res, y_res.T) / n
-            else:
-                ssxm = np.einsum("i,i->", x_res, x_res) / n
-                ssym = np.einsum("ij,ij->j", y_res, y_res) / n
-                ssxym = np.einsum("i,ij->j", x_res, y_res) / n
+            ssxm = np.dot(x_res, x_res) / n
+            ssym = _col_dot(y_res, y_res) / n
+            ssxym = _col_dot(x_res, y_res) / n
         else:
             xmean = np.mean(x, axis=0)
             x_res = x - xmean
-            if hasattr(np, "vecdot"):
-                ssxm = np.vecdot(x_res.T, x_res.T) / n
-                ssym = np.vecdot(y_res.T, y_res.T) / n
-                ssxym = np.vecdot(x_res.T, y_res.T) / n
-            else:
-                ssxm = np.einsum("ij,ij->j", x_res, x_res) / n
-                ssym = np.einsum("ij,ij->j", y_res, y_res) / n
-                ssxym = np.einsum("ij,ij->j", x_res, y_res) / n
+            ssxm = _col_dot(x_res, x_res) / n
+            ssym = _col_dot(y_res, y_res) / n
+            ssxym = _col_dot(x_res, y_res) / n
 
         with np.errstate(divide="ignore", invalid="ignore"):
             degenerate_x = ssxm == 0.0
@@ -251,7 +251,13 @@ class RollingLinearRegression(CustomFactor):
             t_stat = r_value * np.sqrt(
                 df / ((1.0 - r_value + tiny) * (1.0 + r_value + tiny))
             )
-            p_value = 2.0 * student_t.sf(np.abs(t_stat), df)
+            # SciPy < 1.18 returned pvalue=0.0 whenever |r| == 1.0 (including
+            # df == 0); SciPy >= 1.18 removed that branch so df == 0 yields NaN.
+            p_value = np.where(
+                _SCIPY_PRE_118 & (np.abs(r_value) == 1.0),
+                0.0,
+                2.0 * student_t.sf(np.abs(t_stat), df),
+            )
 
         with np.errstate(divide="ignore", invalid="ignore"):
             if df == 0:
@@ -272,10 +278,7 @@ class RollingLinearRegression(CustomFactor):
                     resid = y_res - x_res[:, np.newaxis] * beta
                 else:
                     resid = y_res - x_res * beta
-                if hasattr(np, "vecdot"):
-                    ss_res = np.vecdot(resid.T, resid.T) / n
-                else:
-                    ss_res = np.einsum("ij,ij->j", resid, resid) / n
+                ss_res = _col_dot(resid, resid) / n
                 stderr = np.where(
                     degenerate,
                     np.nan,
