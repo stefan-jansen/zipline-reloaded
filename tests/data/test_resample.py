@@ -16,16 +16,18 @@ from numbers import Real
 
 from parameterized import parameterized
 from numpy.testing import assert_almost_equal
-from numpy import nan, array, full, isnan
+from numpy import array, finfo, float64, full, inf, isnan, nan
 import pandas as pd
 
 from zipline.data.resample import (
     minute_frame_to_session_frame,
+    minute_to_session,
     DailyHistoryAggregator,
     MinuteResampleSessionBarReader,
     ReindexMinuteBarReader,
     ReindexSessionBarReader,
 )
+from zipline.utils.calendar_utils import get_calendar
 
 from zipline.testing import parameter_space
 from zipline.testing.fixtures import (
@@ -634,6 +636,58 @@ class TestMinuteToSession(WithEquityMinuteBarData, ZiplineTestCase):
                 expected.values, result.values, err_msg="sid={0}".format(sid)
             )
 
+    def test_minute_to_session_signed_and_extreme_extrema(self):
+        max_float = finfo(float64).max
+        data_high = array(
+            [
+                -37.63,
+                -5.0,
+                -2.0,  # session 0: all < -1.0 -> high = -2.0
+                nan,
+                nan,
+                nan,  # session 1: all missing -> high = nan
+                -5.0,
+                -1.0,
+                nan,  # session 2: exact -1.0 -> high = -1.0
+                -max_float,
+                -inf,
+                -10.0,  # session 3: negative extreme -> high = -10.0
+            ],
+            dtype=float64,
+        )
+        data_low = array(
+            [
+                10.0,
+                5.0,
+                max_float,  # session 0: exact DBL_MAX -> low = 5.0
+                nan,
+                nan,
+                nan,  # session 1: all missing -> low = nan
+                max_float,
+                max_float,
+                nan,  # session 2: all valid equal DBL_MAX -> low = DBL_MAX
+                max_float,
+                inf,
+                10.0,  # session 3: positive extreme -> low = 10.0
+            ],
+            dtype=float64,
+        )
+        close_locs = array([2, 5, 8, 11], dtype="intp")
+        out_high = full(4, nan, dtype=float64)
+        out_low = full(4, nan, dtype=float64)
+
+        minute_to_session("high", close_locs, data_high, out_high)
+        minute_to_session("low", close_locs, data_low, out_low)
+
+        assert_almost_equal(
+            out_high,
+            array([-2.0, nan, -1.0, -10.0], dtype=float64),
+        )
+        assert_almost_equal(
+            out_low,
+            array([5.0, nan, max_float, 10.0], dtype=float64),
+        )
+
 
 class TestResampleSessionBars(WithBcolzFutureMinuteBarReader, ZiplineTestCase):
     TRADING_CALENDAR_STRS = ("us_futures",)
@@ -722,6 +776,85 @@ class TestResampleSessionBars(WithBcolzFutureMinuteBarReader, ZiplineTestCase):
         assert self.trading_calendar.previous_session(
             self.END_DATE
         ) == self.session_bar_reader.get_last_traded_dt(future, self.END_DATE)
+
+    def test_negative_prices_and_all_missing_session(self):
+        calendar = get_calendar("CMES")
+        sessions = calendar.sessions_in_range(
+            pd.Timestamp("2020-04-20"),
+            pd.Timestamp("2020-04-22"),
+        )
+        range_open = calendar.session_first_minute(sessions[0])
+        range_close = calendar.session_close(sessions[-1])
+        all_minutes = calendar.minutes_in_range(range_open, range_close)
+
+        session_bounds = []
+        for session in sessions:
+            s_open = calendar.session_first_minute(session)
+            s_close = calendar.session_close(session)
+            start_loc = all_minutes.get_loc(s_open)
+            end_loc = all_minutes.get_loc(s_close)
+            session_bounds.append((start_loc, end_loc))
+
+        n_minutes = len(all_minutes)
+        highs = full((n_minutes, 2), nan, dtype=float64)
+        lows = full((n_minutes, 2), nan, dtype=float64)
+
+        # Asset 0: negative prices on session 0 (high=-2.0, low=-5.5),
+        # all-missing on session 1 (nan), exact -1.0 high on session 2.
+        s0_start, _ = session_bounds[0]
+        highs[s0_start : s0_start + 3, 0] = [-4.25, -5.0, -2.0]
+        lows[s0_start : s0_start + 3, 0] = [-4.5, -5.5, -2.5]
+        s2_start, _ = session_bounds[2]
+        highs[s2_start : s2_start + 2, 0] = [-4.25, -1.0]
+        lows[s2_start : s2_start + 2, 0] = [-4.25, -2.0]
+
+        # Asset 1: all-missing on session 0, negative highs (-4.25, -2.0) on
+        # session 1, negative prices on session 2.
+        s1_start, _ = session_bounds[1]
+        highs[s1_start : s1_start + 3, 1] = [-4.25, -2.0, nan]
+        lows[s1_start : s1_start + 3, 1] = [-4.25, -5.0, nan]
+        highs[s2_start : s2_start + 2, 1] = [-10.5, -4.25]
+        lows[s2_start : s2_start + 2, 1] = [-12.0, -6.5]
+
+        class _CustomMinuteReader:
+            first_trading_day = sessions[0]
+            last_available_dt = range_close
+
+            def load_raw_arrays(self, columns, start_dt, end_dt, assets):
+                start_ix = all_minutes.get_loc(start_dt)
+                end_ix = all_minutes.get_loc(end_dt) + 1
+                by_col = {"high": highs, "low": lows}
+                return [by_col[col][start_ix:end_ix, assets] for col in columns]
+
+        reader = MinuteResampleSessionBarReader(calendar, _CustomMinuteReader())
+
+        res_highs, res_lows = reader.load_raw_arrays(
+            ["high", "low"],
+            sessions[0],
+            sessions[-1],
+            [0, 1],
+        )
+        expected_highs = array(
+            [[-2.0, nan], [nan, -2.0], [-1.0, -4.25]],
+            dtype=float64,
+        )
+        expected_lows = array(
+            [[-5.5, nan], [nan, -5.0], [-4.25, -12.0]],
+            dtype=float64,
+        )
+        assert_almost_equal(res_highs, expected_highs)
+        assert_almost_equal(res_lows, expected_lows)
+
+        for sid in (0, 1):
+            for day_ix, session in enumerate(sessions):
+                assert_almost_equal(
+                    reader.get_value(sid, session, "high"),
+                    expected_highs[day_ix, sid],
+                )
+                assert_almost_equal(
+                    reader.get_value(sid, session, "low"),
+                    expected_lows[day_ix, sid],
+                )
 
 
 class TestReindexMinuteBars(WithBcolzEquityMinuteBarReader, ZiplineTestCase):
