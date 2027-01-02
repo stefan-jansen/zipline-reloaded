@@ -1573,6 +1573,47 @@ class FactorTestCase(BaseUSEquityPipelineTestCase):
             mask=self.build_mask(self.ones_mask(shape=shape)),
         )
 
+    def test_clip_mask(self):
+        f = F()
+        m = Mask()
+
+        assert f.clip(-1.0, 1.0, mask=m).mask is m
+        assert f.clip(-1.0, 1.0).mask is not m
+
+        input_array = np.array(
+            [
+                [-5.0, 0.0, 5.0, nan, 0.5],
+                [2.0, -3.0, 0.25, 4.0, -0.5],
+                [0.0, 0.5, -0.25, 10.0, -10.0],
+                [1.0, 1.0, 1.0, 1.0, 1.0],
+                [-1.0, -1.0, -1.0, -1.0, -1.0],
+            ],
+            dtype=float,
+        )
+        mask_data = ~np.eye(len(input_array), dtype=bool)
+        expected = np.where(
+            mask_data,
+            np.clip(input_array, -1.0, 1.0),
+            nan,
+        )
+
+        self.check_terms(
+            terms={"clip": f.clip(-1.0, 1.0, mask=m)},
+            initial_workspace={
+                f: input_array,
+                m: mask_data,
+            },
+            expected={
+                "clip": expected,
+            },
+            mask=self.build_mask(np.ones_like(mask_data, dtype=bool)),
+        )
+
+        with pytest.raises(TypeError):
+            f.clip(-1.0, 1.0, mask=None)
+        with pytest.raises(TypeError):
+            f.clip(-1.0, 1.0, mask="not_a_filter")
+
 
 class TestTermReprs:
     """
