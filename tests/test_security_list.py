@@ -12,8 +12,10 @@ from zipline.testing.fixtures import (
     WithMakeAlgo,
     ZiplineTestCase,
 )
+from zipline.finance.asset_restrictions import SecurityListRestrictions
 from zipline.utils import factory
 from zipline.utils.security_list import (
+    SecurityList,
     SecurityListSet,
     load_from_directory,
 )
@@ -284,3 +286,138 @@ class SecurityListTestCase(WithMakeAlgo, ZiplineTestCase):
         assert TradingControlViolation == ctx.type
         exc_msg = str(ctx.value)
         assert "RestrictedListOrder" in exc_msg
+
+    def test_security_list_cache_isolation_across_dates(self):
+        aapl = self.asset_finder.retrieve_asset(1)
+        bzq = self.asset_finder.retrieve_asset(3)
+        kd1 = pd.Timestamp("2014-01-02")
+        kd2 = pd.Timestamp("2015-01-02")
+        data = {
+            kd1: {kd1: {"add": ["BZQ"], "delete": []}},
+            kd2: {kd2: {"add": ["AAPL"], "delete": []}},
+        }
+        sl = SecurityList(data, lambda: kd2, self.asset_finder)
+        restrictions = SecurityListRestrictions(sl)
+
+        dt_late = pd.Timestamp("2015-01-05", tz="UTC")
+        dt_early = pd.Timestamp("2014-06-02", tz="UTC")
+        dt_before = pd.Timestamp("2013-12-01", tz="UTC")
+
+        # Query later date first to populate cache across both knowledge dates.
+        assert restrictions.is_restricted(aapl, dt_late) is True
+        assert restrictions.is_restricted(bzq, dt_late) is True
+
+        # Earlier dates must not observe additions from later knowledge dates.
+        assert restrictions.is_restricted(aapl, dt_early) is False
+        assert restrictions.is_restricted(bzq, dt_early) is True
+        assert restrictions.is_restricted(aapl, dt_before) is False
+        assert restrictions.is_restricted(bzq, dt_before) is False
+
+        # Later date remains restricted after querying earlier dates.
+        assert restrictions.is_restricted(aapl, dt_late) is True
+        assert restrictions.is_restricted(bzq, dt_late) is True
+
+        # Mutating the returned set must not corrupt the internal cache.
+        returned = sl.current_securities(dt_early)
+        returned.add(aapl.sid)
+        assert sl.current_securities(dt_early) == {bzq.sid}
+
+        empty_before = sl.current_securities(dt_before)
+        empty_before.add(aapl.sid)
+        assert sl.current_securities(dt_before) == set()
+
+    def test_security_list_sorted_effective_dates_and_idempotent_delete(self):
+        aapl = self.asset_finder.retrieve_asset(1)
+        bzq = self.asset_finder.retrieve_asset(3)
+        kd1 = pd.Timestamp("2014-01-02")
+        kd2 = pd.Timestamp("2015-01-02")
+
+        # Later effective_date appears before earlier effective_date in dict,
+        # and kd2 repeats a delete plus a delete for a non-member symbol.
+        data = {
+            kd1: {
+                pd.Timestamp("2015-01-02"): {"add": [], "delete": ["BZQ"]},
+                pd.Timestamp("2014-01-02"): {"add": ["BZQ"], "delete": []},
+            },
+            kd2: {
+                pd.Timestamp("2015-01-02"): {
+                    "add": ["AAPL"],
+                    "delete": ["BZQ", "URTY"],
+                },
+            },
+        }
+        sl = SecurityList(data, lambda: kd2, self.asset_finder)
+        restrictions = SecurityListRestrictions(sl)
+
+        assert (
+            restrictions.is_restricted(aapl, pd.Timestamp("2015-01-05", tz="UTC"))
+            is True
+        )
+        assert (
+            restrictions.is_restricted(bzq, pd.Timestamp("2015-01-05", tz="UTC"))
+            is False
+        )
+
+    def test_security_list_tz_aware_knowledge_dates(self):
+        aapl = self.asset_finder.retrieve_asset(1)
+        kd1 = pd.Timestamp("2014-01-02", tz="UTC")
+        kd2 = pd.Timestamp("2014-06-02", tz="UTC")
+        data = {
+            kd1: {pd.Timestamp("2014-01-02"): {"add": ["AAPL"], "delete": []}},
+            kd2: {pd.Timestamp("2014-06-02"): {"add": ["BZQ"], "delete": []}},
+        }
+        sl = SecurityList(data, lambda: kd2, self.asset_finder)
+        restrictions = SecurityListRestrictions(sl)
+
+        assert (
+            restrictions.is_restricted(aapl, pd.Timestamp("2014-06-02", tz="UTC"))
+            is True
+        )
+        assert restrictions.is_restricted(aapl, pd.Timestamp("2014-06-02")) is True
+        assert (
+            restrictions.is_restricted(
+                aapl, pd.Timestamp("2014-06-01 16:00", tz="US/Eastern")
+            )
+            is True
+        )
+        assert restrictions.is_restricted(aapl, pd.Timestamp("2013-12-31")) is False
+
+    def test_security_list_caller_mutation_with_warm_and_uncached_kds(self):
+        aapl = self.asset_finder.retrieve_asset(1)
+        bzq = self.asset_finder.retrieve_asset(3)
+        urty = self.asset_finder.retrieve_asset(4)
+        kd1 = pd.Timestamp("2014-01-02")
+        kd2 = pd.Timestamp("2014-06-02")
+        kd3 = pd.Timestamp("2015-01-02")
+        data = {
+            kd1: {kd1: {"add": ["BZQ"], "delete": []}},
+            kd2: {kd2: {"add": ["AAPL"], "delete": []}},
+            kd3: {kd3: {"add": ["URTY"], "delete": []}},
+        }
+        sl = SecurityList(data, lambda: kd3, self.asset_finder)
+
+        dt1 = pd.Timestamp("2014-02-01", tz="UTC")
+        dt2 = pd.Timestamp("2014-08-01", tz="UTC")
+        dt3 = pd.Timestamp("2015-02-01", tz="UTC")
+
+        # Warm kd1 and kd3 while leaving kd2 uncached.
+        res1 = sl.current_securities(dt1)
+        res3 = sl.current_securities(dt3)
+        assert res1 == {bzq.sid}
+        assert res3 == {bzq.sid, aapl.sid, urty.sid}
+
+        # Mutating the returned sets must not affect cached snapshots.
+        res1.clear()
+        res3.add(999999)
+        assert sl.current_securities(dt1) == {bzq.sid}
+        assert sl.current_securities(dt3) == {bzq.sid, aapl.sid, urty.sid}
+
+        # Querying uncached kd2 after warm kd1 copies on write and stays isolated.
+        res2 = sl.current_securities(dt2)
+        assert res2 == {bzq.sid, aapl.sid}
+        res2.remove(bzq.sid)
+        res2.add(urty.sid)
+
+        assert sl.current_securities(dt1) == {bzq.sid}
+        assert sl.current_securities(dt2) == {bzq.sid, aapl.sid}
+        assert sl.current_securities(dt3) == {bzq.sid, aapl.sid, urty.sid}

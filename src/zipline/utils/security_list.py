@@ -1,3 +1,4 @@
+from bisect import bisect_right
 import warnings
 from datetime import datetime
 from os import listdir
@@ -30,6 +31,7 @@ class SecurityList:
         self.data = data
         self._cache = {}
         self._knowledge_dates = self.make_knowledge_dates(self.data)
+        self._aligned_knowledge_dates = {}
         self.current_date = current_date_func
         self.count = 0
         self._current_set = set()
@@ -57,25 +59,49 @@ class SecurityList:
         )
         return item in self.current_securities(self.current_date())
 
+    @staticmethod
+    def _align_dt(ts, tz):
+        if tz is None:
+            return ts.tz_localize(None) if ts.tz is not None else ts
+        if ts.tz is None:
+            return ts.tz_localize(tz)
+        return ts.tz_convert(tz)
+
     def current_securities(self, dt):
-        for kd in self._knowledge_dates:
-            if dt < kd.tz_localize(dt.tzinfo):
-                break
-            if kd in self._cache:
-                self._current_set = self._cache[kd]
+        dt = pd.Timestamp(dt)
+        dt_tz = dt.tz
+        aligned_kds = self._aligned_knowledge_dates.get(dt_tz)
+        if aligned_kds is None:
+            aligned_kds = [
+                self._align_dt(pd.Timestamp(kd), dt_tz) for kd in self._knowledge_dates
+            ]
+            self._aligned_knowledge_dates[dt_tz] = aligned_kds
+
+        end = bisect_right(aligned_kds, dt)
+        current = None
+        for i in range(end):
+            kd = self._knowledge_dates[i]
+            cached = self._cache.get(kd)
+            if cached is not None:
+                current = cached
                 continue
 
-            for effective_date, changes in iter(self.data[kd].items()):
-                self.update_current(
-                    effective_date, changes["add"], self._current_set.add
-                )
+            if current is None:
+                current = set()
+            elif type(current) is not set:
+                current = set(current)
 
-                self.update_current(
-                    effective_date, changes["delete"], self._current_set.remove
-                )
+            for effective_date, changes in sorted(self.data[kd].items()):
+                self.update_current(effective_date, changes["add"], current.add)
 
-            self._cache[kd] = self._current_set
-        return self._current_set
+                self.update_current(effective_date, changes["delete"], current.discard)
+
+            self._cache[kd] = frozenset(current)
+        if current is None:
+            return set()
+        if type(current) is frozenset:
+            return set(current)
+        return current
 
     def update_current(self, effective_date, symbols, change_func):
         for symbol in symbols:
