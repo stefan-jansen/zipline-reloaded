@@ -251,13 +251,12 @@ class RollingLinearRegression(CustomFactor):
             t_stat = r_value * np.sqrt(
                 df / ((1.0 - r_value + tiny) * (1.0 + r_value + tiny))
             )
-            # SciPy < 1.18 returned pvalue=0.0 whenever |r| == 1.0 (including
-            # df == 0); SciPy >= 1.18 removed that branch so df == 0 yields NaN.
-            p_value = np.where(
-                _SCIPY_PRE_118 & (np.abs(r_value) == 1.0),
-                0.0,
-                2.0 * student_t.sf(np.abs(t_stat), df),
-            )
+            if df == 0 and _SCIPY_PRE_118:
+                # SciPy < 1.18 short-circuited n == 2 (prob=1.0 if y[0]==y[1],
+                # else 0.0); SciPy >= 1.18 evaluates 2 * student_t.sf(0, 0)=NaN.
+                p_value = np.where(degenerate, np.nan, 0.0)
+            else:
+                p_value = 2.0 * student_t.sf(np.abs(t_stat), df)
 
         with np.errstate(divide="ignore", invalid="ignore"):
             if df == 0:

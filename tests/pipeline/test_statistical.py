@@ -1258,10 +1258,10 @@ class TestVectorizedRegressionAndSpearman:
                 ("stderr", ref.stderr),
             ):
                 got = getattr(out, field)[j]
-                if j == 8 and field == "stderr":
-                    # On nearly collinear data with large offsets, residual-
-                    # variance stderr avoids platform-dependent (1 - r**2)
-                    # cancellation present in older/alternative BLAS builds.
+                if field == "stderr" and (j in (1, 2) or (two_d and j == 8)):
+                    # On exact or nearly collinear lines (and large offsets),
+                    # residual-variance stderr avoids platform-dependent
+                    # (1 - r**2) cancellation in alternative BLAS builds.
                     xc = xj - np.mean(xj)
                     yc = y[:, j] - np.mean(y[:, j])
                     resid = yc - out.beta[j] * xc
