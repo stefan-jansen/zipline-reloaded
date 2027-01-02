@@ -335,9 +335,10 @@ class HDF5DailyBarWriter:
                 columns=np.array([], dtype="int64"),
             )
             return self.write(
-                country_code,
-                {f: empty_frame.copy() for f in FIELDS},
-                scaling_factors,
+                country_code=country_code,
+                frames={f: empty_frame.copy() for f in FIELDS},
+                currency_codes=currency_codes,
+                scaling_factors=scaling_factors,
             )
 
         sids, frames = zip(*data)
@@ -688,14 +689,24 @@ class HDF5DailyBarReader(CurrencyAwareSessionBarReader):
         currency_codes : np.array[object]
             Array of currency codes for listing currencies of ``sids``.
         """
+        sids = np.asarray(sids)
+        if len(self.sids) == 0:
+            return np.full(len(sids), None, dtype=object)
+
         # Find the index of requested sids in our stored sids.
         ixs = self.sids.searchsorted(sids, side="left")
 
-        result = self._currency_codes[ixs]
+        # searchsorted returns len(self.sids) when a sid is greater than all
+        # stored sids. Clamp out-of-bounds indices before indexing and mask them
+        # as not found below.
+        in_bounds = ixs < len(self.sids)
+        safe_ixs = np.where(in_bounds, ixs, 0)
+
+        result = self._currency_codes[safe_ixs]
 
         # searchsorted returns the index of the next lowest sid if the lookup
         # fails. Fill these sids with the special "missing" sentinel.
-        not_found = self.sids[ixs] != sids
+        not_found = ~in_bounds | (self.sids[safe_ixs] != sids)
 
         result[not_found] = None
 
@@ -810,6 +821,9 @@ class HDF5DailyBarReader(CurrencyAwareSessionBarReader):
             input dt as a vantage point.
         """
         sid_ix = self.sids.searchsorted(asset.sid)
+        if sid_ix == len(self.sids) or self.sids[sid_ix] != asset.sid:
+            return pd.NaT
+
         # Used to get a slice of all dates up to and including ``dt``.
         dt_limit_ix = self.dates.searchsorted(dt.asm8, side="right")
 
