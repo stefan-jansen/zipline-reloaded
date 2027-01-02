@@ -1303,6 +1303,7 @@ class Factor(RestrictedDTypeMixin, ComputableTerm):
         """
         return (-inf < self) & (self < inf)
 
+    @expect_types(mask=(Filter, NotSpecifiedType))
     def clip(self, min_bound, max_bound, mask=NotSpecified):
         """
         Clip (limit) the values in a factor.
@@ -1340,6 +1341,7 @@ class Factor(RestrictedDTypeMixin, ComputableTerm):
             inputs=[self],
             min_bound=min_bound,
             max_bound=max_bound,
+            mask=mask,
         )
 
     @classmethod
