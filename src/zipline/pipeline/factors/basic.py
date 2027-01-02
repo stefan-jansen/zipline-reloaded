@@ -4,7 +4,6 @@
 from numbers import Number
 from numpy import (
     arange,
-    average,
     clip,
     copyto,
     exp,
@@ -252,6 +251,20 @@ class _ExponentialWeightedFactor(SingleInputMixin, CustomFactor):
 
     params = ("decay_rate",)
 
+    def _validate(self):
+        super(_ExponentialWeightedFactor, self)._validate()
+        decay_rate = self.params["decay_rate"]
+        if not isinstance(decay_rate, Number) or isinstance(decay_rate, bool):
+            raise TypeError(
+                "`decay_rate` must be a number. %s was passed."
+                % type(decay_rate).__name__
+            )
+        if not (0.0 < decay_rate <= 1.0):
+            raise ValueError(
+                "`decay_rate` must satisfy 0 < decay_rate <= 1. %s was passed."
+                % decay_rate
+            )
+
     @classmethod
     @expect_types(span=Number)
     def from_span(cls, inputs, window_length, span, **kwargs):
@@ -283,11 +296,10 @@ class _ExponentialWeightedFactor(SingleInputMixin, CustomFactor):
         :class:`ExponentialWeightedMovingAverage` and
         :class:`ExponentialWeightedMovingStdDev`.
         """
-        if span <= 1:
-            raise ValueError("`span` must be a positive number. %s was passed." % span)
+        if not (span > 1):
+            raise ValueError("`span` must be greater than 1. %s was passed." % span)
 
         decay_rate = 1.0 - (2.0 / (1.0 + span))
-        assert 0.0 < decay_rate <= 1.0
 
         return cls(
             inputs=inputs, window_length=window_length, decay_rate=decay_rate, **kwargs
@@ -325,18 +337,18 @@ class _ExponentialWeightedFactor(SingleInputMixin, CustomFactor):
         :class:`ExponentialWeightedMovingAverage` and
         :class:`ExponentialWeightedMovingStdDev`.
         """
-        if halflife <= 0:
+        if not (halflife > 0):
             raise ValueError(
-                "`span` must be a positive number. %s was passed." % halflife
+                "`halflife` must be a positive number. %s was passed." % halflife
             )
         decay_rate = exp(log(0.5) / halflife)
-        assert 0.0 < decay_rate <= 1.0
 
         return cls(
             inputs=inputs, window_length=window_length, decay_rate=decay_rate, **kwargs
         )
 
     @classmethod
+    @expect_types(center_of_mass=Number)
     def from_center_of_mass(cls, inputs, window_length, center_of_mass, **kwargs):
         """
         Convenience constructor for passing `decay_rate` in terms of center of
@@ -367,10 +379,17 @@ class _ExponentialWeightedFactor(SingleInputMixin, CustomFactor):
         :class:`ExponentialWeightedMovingAverage` and
         :class:`ExponentialWeightedMovingStdDev`.
         """
+        if not (center_of_mass > 0):
+            raise ValueError(
+                "`center_of_mass` must be a positive number. %s was passed."
+                % center_of_mass
+            )
+        decay_rate = 1.0 - (1.0 / (1.0 + center_of_mass))
+
         return cls(
             inputs=inputs,
             window_length=window_length,
-            decay_rate=(1.0 - (1.0 / (1.0 + center_of_mass))),
+            decay_rate=decay_rate,
             **kwargs,
         )
 
@@ -407,11 +426,13 @@ class ExponentialWeightedMovingAverage(_ExponentialWeightedFactor):
     """
 
     def compute(self, today, assets, out, data, decay_rate):
-        out[:] = average(
-            data,
-            axis=0,
-            weights=exponential_weights(len(data), decay_rate),
-        )
+        weights = exponential_weights(len(data), decay_rate)
+        valid = ~isnan(data)
+        valid_weights = np.where(valid, weights[:, None], 0.0)
+        weight_sum = np_sum(valid_weights, axis=0)
+        safe_weight_sum = np.where(weight_sum > 0, weight_sum, 1.0)
+        weighted_sum = np_sum(np.where(valid, data, 0.0) * valid_weights, axis=0)
+        out[:] = np.where(weight_sum > 0, weighted_sum / safe_weight_sum, np.nan)
 
 
 class ExponentialWeightedMovingStdDev(_ExponentialWeightedFactor):
@@ -446,14 +467,27 @@ class ExponentialWeightedMovingStdDev(_ExponentialWeightedFactor):
     """
 
     def compute(self, today, assets, out, data, decay_rate):
+        if len(data) < 2:
+            out[:] = np.nan
+            return
+
         weights = exponential_weights(len(data), decay_rate)
+        valid = ~isnan(data)
+        valid_weights = np.where(valid, weights[:, None], 0.0)
+        weight_sum = np_sum(valid_weights, axis=0)
+        safe_weight_sum = np.where(weight_sum > 0, weight_sum, 1.0)
 
-        mean = average(data, axis=0, weights=weights)
-        variance = average((data - mean) ** 2, axis=0, weights=weights)
+        mean = (
+            np_sum(np.where(valid, data, 0.0) * valid_weights, axis=0) / safe_weight_sum
+        )
+        diff = np.where(valid, data - mean, 0.0)
+        variance = np_sum((diff**2) * valid_weights, axis=0) / safe_weight_sum
 
-        squared_weight_sum = np_sum(weights) ** 2
-        bias_correction = squared_weight_sum / (squared_weight_sum - np_sum(weights**2))
-        out[:] = sqrt(variance * bias_correction)
+        squared_weight_sum = weight_sum**2
+        bias_denom = squared_weight_sum - np_sum(valid_weights**2, axis=0)
+        safe_bias_denom = np.where(bias_denom > 0, bias_denom, 1.0)
+        bias_correction = squared_weight_sum / safe_bias_denom
+        out[:] = np.where(bias_denom > 0, sqrt(variance * bias_correction), np.nan)
 
 
 class LinearWeightedMovingAverage(SingleInputMixin, CustomFactor):
